@@ -296,6 +296,15 @@
     <div id="modal-root" hx-swap-oob="innerHTML"></div>
 </th:block>
 
+<th:block th:fragment="mcpCatalogRejected">
+    <div id="mcp-catalog-feedback" hx-swap-oob="innerHTML">
+        <p class="alert alert-warning">
+            MCP catalog not saved. Check server names and URLs. OAuth requires an absolute HTTPS server URL without
+            placeholders and cannot be combined with an Authorization header.
+        </p>
+    </div>
+</th:block>
+
 <th:block th:fragment="usageEmpty">
     <section class="settings-section">
         <p class="text-muted">No active project is selected.</p>
@@ -453,14 +462,15 @@
                     >
                         <button
                             th:if="${activeProject != null}"
-                            class="nav-link active"
+                            class="nav-link"
+                            th:classappend="${showMcpSettings != true ? ' active' : ''}"
                             id="settings-current-project-tab"
                             data-bs-toggle="pill"
                             data-bs-target="#settings-current-project"
                             type="button"
                             role="tab"
                             aria-controls="settings-current-project"
-                            aria-selected="true"
+                            th:attr="aria-selected=${showMcpSettings != true ? 'true' : 'false'}"
                         >
                             Current Project
                         </button>
@@ -484,7 +494,8 @@
                             type="button"
                             role="tab"
                             aria-controls="settings-mcp-servers"
-                            aria-selected="false"
+                            th:attr="aria-selected=${showMcpSettings == true ? 'true' : 'false'}"
+                            th:classappend="${showMcpSettings == true ? ' active' : ''}"
                         >
                             MCP Servers
                         </button>
@@ -508,8 +519,8 @@
                             type="button"
                             role="tab"
                             aria-controls="settings-hooks"
-                            th:attr="aria-selected=${activeProject == null ? 'true' : 'false'}"
-                            th:classappend="${activeProject == null ? ' active' : ''}"
+                            th:attr="aria-selected=${activeProject == null and showMcpSettings != true ? 'true' : 'false'}"
+                            th:classappend="${activeProject == null and showMcpSettings != true ? ' active' : ''}"
                         >
                             Hooks
                         </button>
@@ -590,7 +601,8 @@
                         ></div>
                         <div
                             th:if="${activeProject != null}"
-                            class="tab-pane fade show active"
+                            class="tab-pane fade"
+                            th:classappend="${showMcpSettings != true ? ' show active' : ''}"
                             id="settings-current-project"
                             role="tabpanel"
                             aria-labelledby="settings-current-project-tab"
@@ -744,19 +756,27 @@
 
                         <div
                             class="tab-pane fade"
+                            th:classappend="${showMcpSettings == true ? ' show active' : ''}"
                             id="settings-mcp-servers"
                             role="tabpanel"
                             aria-labelledby="settings-mcp-servers-tab"
                             tabindex="0"
                         >
+                            <p
+                                th:if="${mcpOAuthResult != null}"
+                                th:class="${mcpOAuthResult.warning ? 'alert alert-warning' : 'alert alert-success'}"
+                                role="status"
+                                th:text="${mcpOAuthResult.message}"
+                            ></p>
+                            <div id="mcp-catalog-feedback" aria-live="polite"></div>
                             <form
                                 class="settings-form settings-mcp-form"
                                 hx-post="/ui/settings/mcp/apply"
-                                hx-target="#modal-root"
-                                hx-swap="innerHTML"
+                                hx-swap="none"
                                 data-settings-mcp-form
                             >
                                 <input type="hidden" name="mcpCatalogJson" value="">
+                                <input type="hidden" name="mcpCsrf" th:value="${mcpCsrf}">
                                 <section class="settings-section settings-mcp-section" data-settings-mcp-field>
                                     <div class="settings-section-header">
                                         <button
@@ -792,11 +812,22 @@
                                     <button type="submit" class="btn btn-primary">Apply MCP Catalog</button>
                                 </div>
                             </form>
+                            <th:block th:each="server : ${mcpServersValue}">
+                                <form
+                                    th:if="${server.oauth != null and mcpCsrf != null}"
+                                    th:id="${'mcp-oauth-action-' + server.id}"
+                                    method="post"
+                                    hx-boost="false"
+                                    data-mcp-oauth-form
+                                >
+                                    <input type="hidden" name="mcpCsrf" th:value="${mcpCsrf}">
+                                </form>
+                            </th:block>
                         </div>
 
                         <div
                             class="tab-pane fade"
-                            th:classappend="${activeProject == null ? ' show active' : ''}"
+                            th:classappend="${activeProject == null and showMcpSettings != true ? ' show active' : ''}"
                             id="settings-hooks"
                             role="tabpanel"
                             aria-labelledby="settings-hooks-tab"

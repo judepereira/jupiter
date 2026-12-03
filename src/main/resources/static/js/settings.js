@@ -150,6 +150,8 @@ function serializeMcpCatalog(form) {
             name: name,
             url: url,
             enabled: enabled,
+            oauthEnabled: !!server.querySelector("[data-mcp-oauth-enabled]")?.checked,
+            oauthClientId: server.querySelector("[data-mcp-oauth-client-id]")?.value ?? "",
             exposedProjectIds: exposedProjectIds,
             headers: headers,
         };
@@ -204,6 +206,18 @@ function handleMcpFormSubmit(event) {
     }
 }
 
+function confirmMcpOAuthNavigation(event) {
+    if (
+        event.target.matches("[data-mcp-oauth-form]") &&
+        !window.confirm(
+            "This action uses the saved MCP configuration and leaves this page. Unsaved changes will be lost. Continue?",
+        )
+    ) {
+        event.preventDefault();
+    }
+}
+
+document.addEventListener("submit", confirmMcpOAuthNavigation, true);
 document.addEventListener("click", handleEnvironmentVariableClick, true);
 document.addEventListener("click", handleMcpClick, true);
 document.addEventListener("submit", handleMcpFormSubmit, true);

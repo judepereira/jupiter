@@ -13,6 +13,7 @@ import com.judepereira.jupiter.command.CommandCatalogService.CommandKind;
 import com.judepereira.jupiter.command.CommandCatalogService.CommandMutationException;
 import com.judepereira.jupiter.command.CommandStreamService;
 import com.judepereira.jupiter.config.HttpAuthProperties;
+import com.judepereira.jupiter.config.McpOAuthCallbackConfig.Callback;
 import com.judepereira.jupiter.config.PublicRequestScheme;
 import com.judepereira.jupiter.git.GitAutoUpdateService;
 import com.judepereira.jupiter.git.ManualGitPullCoordinator;
@@ -30,6 +31,7 @@ import com.judepereira.jupiter.ui.ChatPresentationService.ChatMessage;
 import com.judepereira.jupiter.ui.balloon.SystemBalloonService;
 import com.judepereira.jupiter.ui.rail.WorkspaceRailRefreshService;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -41,8 +43,11 @@ import lombok.extern.log4j.Log4j2;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -86,6 +91,12 @@ public class UiController {
     private final String userHome;
 
     private final ChatStreamRuntime chatStreamRuntime;
+
+    @Autowired
+    private Callback mcpOAuthCallback;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     private ManualGitPullCoordinator manualGitPullCoordinator() {
         return manualGitPullCoordinator;
@@ -548,12 +559,33 @@ public class UiController {
         return "fragments/projects :: modalClose";
     }
 
+    @GetMapping("/settings/mcp")
+    public String mcpSettingsPage(Model model, HttpServletRequest request, HttpServletResponse response) {
+        index(model);
+        settingsModal(model);
+        prepareMcpSettings(model, request, response);
+        model.addAttribute("showMcpSettings", true);
+        model.addAttribute("mcpOAuthResult", McpOAuthBrowser.takeResult(request));
+        return "index";
+    }
+
     @GetMapping("/ui/settings")
+    public String settingsModalRequest(Model model, HttpServletRequest request, HttpServletResponse response) {
+        String template = settingsModal(model);
+        prepareMcpSettings(model, request, response);
+        return template;
+    }
+
     public String settingsModal(Model model) {
         AppStateView view = appStateService.loadViewData();
         populateProjectModel(model, view);
         populateSettingsModel(model);
         return "fragments/projects :: settingsModal";
+    }
+
+    private void prepareMcpSettings(Model model, HttpServletRequest request, HttpServletResponse response) {
+        McpOAuthBrowser.prepareSettings(request, response, model);
+        model.addAttribute("mcpOAuthCallbackConfigured", mcpOAuthCallback != null && mcpOAuthCallback.uri() != null);
     }
 
     private void populateSettingsModel(Model model) {
@@ -569,7 +601,24 @@ public class UiController {
                 commandCatalogService.list(workspace).stream().filter(command -> !command.editable()).toList());
         populateSettingsModels(model);
         model.addAttribute("agentPreferences", agentPreferenceService.list());
-        model.addAttribute("mcpServers", appStateService.listMcpServers());
+        List<McpServerView> mcpServers = appStateService.listMcpServers();
+        model.addAttribute("mcpServers", mcpServers);
+        Map<Long, String> mcpOAuthStatuses = new LinkedHashMap<>();
+        for (McpServerView server : mcpServers) {
+            if (server.oauth() == null) {
+                continue;
+            }
+            try {
+                boolean connected = appStateService.loadMcpOAuthCredentials(server.id(), server.oauth().version())
+                        .isPresent();
+                mcpOAuthStatuses.put(server.id(), connected ? "authorized" : "notAuthorized");
+            } catch (RuntimeException e) {
+                log.warn("Could not read MCP OAuth connection status for server {} ({})", server.id(),
+                        e.getClass().getSimpleName());
+                mcpOAuthStatuses.put(server.id(), "unavailable");
+            }
+        }
+        model.addAttribute("mcpOAuthStatuses", mcpOAuthStatuses);
         Map<Long, McpProjectMcpServerRuntimeManager.DiscoveredServer> discoveredMcpServers = new LinkedHashMap<>();
         if (mcpRuntimeManager != null) {
             for (var discoveredServer : mcpRuntimeManager.discoveredServers()) {
@@ -807,7 +856,16 @@ public class UiController {
     }
 
     @PostMapping("/ui/settings/mcp/apply")
-    public String applyMcpSettings(@RequestParam("mcpCatalogJson") String mcpCatalogJson, Model model) {
+    public String applyMcpSettingsRequest(@RequestParam("mcpCatalogJson") String mcpCatalogJson, Model model,
+            HttpServletRequest request, HttpServletResponse response) {
+        if (!McpOAuthBrowser.allowsPost(request, mcpOAuthCallback, false)) {
+            response.setStatus(HttpStatus.FORBIDDEN.value());
+            return "fragments/projects :: mcpCatalogRejected";
+        }
+        return applyMcpSettings(mcpCatalogJson, model);
+    }
+
+    public String applyMcpSettings(String mcpCatalogJson, Model model) {
         return applyMcpSettingsInternal(mcpCatalogJson, model);
     }
 
@@ -838,28 +896,40 @@ public class UiController {
     }
 
     String applyMcpSettingsInternal(String mcpCatalogJson, Model model) {
-        AppStateView view = appStateService.loadViewData();
-        if (view.activeProject() == null) {
-            return "fragments/projects :: modalClose";
-        }
-
-        McpCatalogPayload payload;
+        Set<Long> affectedProjects = new LinkedHashSet<>();
         try {
-            payload = SseJson.readValue(mcpCatalogJson, McpCatalogPayload.class);
-        } catch (Exception e) {
-            throw new IllegalStateException("Invalid MCP catalog payload", e);
+            McpCatalogPayload payload = SseJson.readValue(mcpCatalogJson, McpCatalogPayload.class);
+            if (transactionManager == null) {
+                saveMcpCatalog(payload, affectedProjects);
+            } else {
+                new TransactionTemplate(transactionManager)
+                        .executeWithoutResult(status -> saveMcpCatalog(payload, affectedProjects));
+            }
+        } catch (JsonProcessingException | IllegalArgumentException e) {
+            log.warn("Invalid MCP catalog settings ({})", e.getClass().getSimpleName());
+            return "fragments/projects :: mcpCatalogRejected";
         }
 
+        affectedProjects.forEach(this::reloadMcpRuntimeForProject);
+        return "fragments/projects :: modalClose";
+    }
+
+    private void saveMcpCatalog(McpCatalogPayload payload, Set<Long> affectedProjects) {
+        if (payload == null) {
+            throw new IllegalArgumentException("Missing MCP catalog");
+        }
         List<McpServerView> currentServers = appStateService.listMcpServers();
         Map<Long, McpServerView> currentById = new LinkedHashMap<>();
         for (McpServerView server : currentServers) {
             currentById.put(server.id(), server);
         }
 
-        Set<Long> affectedProjects = new LinkedHashSet<>();
         Set<Long> payloadServerIds = payload.serverIds();
         List<McpServerPayload> servers = payload.servers() == null ? List.of() : payload.servers();
         for (McpServerPayload server : servers) {
+            if (server.name() == null || server.name().isBlank() || server.url() == null || server.url().isBlank()) {
+                throw new IllegalArgumentException("MCP server name and URL are required");
+            }
             List<McpServerHeader> headers = server.headers() == null
                     ? List.of()
                     : server.headers().stream().map(header -> new McpServerHeader(header.name(), header.value()))
@@ -867,15 +937,20 @@ public class UiController {
             List<Long> exposedProjectIds = server.exposedProjectIds() == null
                     ? List.of()
                     : List.copyOf(server.exposedProjectIds());
+            McpServerView current = currentById.get(server.id());
+            McpOAuthConfiguration previousAuth = current == null ? null : current.oauth();
+            boolean oauthEnabled = server.oauthEnabled() == null ? previousAuth != null : server.oauthEnabled();
+            String clientId = server.oauthEnabled() == null && previousAuth != null
+                    ? previousAuth.clientId()
+                    : server.oauthClientId();
             McpServerView saved;
-            if (server.id() != null && currentById.containsKey(server.id())) {
-                McpServerView current = currentById.get(server.id());
+            if (current != null) {
                 affectedProjects.addAll(current.exposedProjectIds());
-                saved = appStateService.updateMcpServer(server.id(), server.name(), server.url(), server.enabled(),
-                        headers, exposedProjectIds);
+                saved = appStateService.updateMcpServerWithAuth(server.id(), server.name(), server.url(),
+                        server.enabled(), headers, exposedProjectIds, oauthEnabled, clientId);
             } else {
-                saved = appStateService.createMcpServer(server.name(), server.url(), server.enabled(), headers,
-                        exposedProjectIds);
+                saved = appStateService.createMcpServerWithAuth(server.name(), server.url(), server.enabled(), headers,
+                        exposedProjectIds, oauthEnabled, clientId);
             }
             if (server.disabledToolNames() != null) {
                 appStateService.updateMcpServerDisabledTools(saved.id(), server.disabledToolNames());
@@ -890,9 +965,6 @@ public class UiController {
             affectedProjects.addAll(server.exposedProjectIds());
             appStateService.deleteMcpServer(server.id());
         }
-
-        affectedProjects.forEach(this::reloadMcpRuntimeForProject);
-        return "fragments/projects :: modalClose";
     }
 
     private void reloadMcpRuntimeForProject(long projectId) {
@@ -1527,7 +1599,8 @@ public class UiController {
     }
 
     private record McpServerPayload(Long id, String name, String url, boolean enabled,
-            List<McpServerHeaderPayload> headers, List<Long> exposedProjectIds, Set<String> disabledToolNames) {
+            List<McpServerHeaderPayload> headers, List<Long> exposedProjectIds, Set<String> disabledToolNames,
+            Boolean oauthEnabled, String oauthClientId) {
     }
 
     private record McpServerHeaderPayload(String name, String value) {

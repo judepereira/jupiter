@@ -58,8 +58,8 @@ class UiControllerSystemBalloonTests {
                         Persistence.RailStatus.NONE)),
                 new ProjectView(1L, "Alpha", "/tmp/alpha", null, List.of(), null, false, Persistence.RailStatus.NONE),
                 List.of(), null, List.of(), null, null, false));
-        when(appStateService.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(
-                new McpServerView(10L, "GitHub MCP", "http://localhost:3000", true, List.of(), List.of(1L), Set.of())));
+        when(appStateService.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(new McpServerView(10L,
+                "GitHub MCP", "http://localhost:3000", true, List.of(), List.of(1L), Set.of(), null)));
         when(runtimeManager.connectionStatuses(1L)).thenReturn(Map.of(10L, McpRuntimeEvents.ConnectionStatus.FAILED));
         doNothing().when(balloonService).publishWarning(any(), anyString(), anyString());
         when(balloonService.markShellInitialized("shell-1")).thenReturn(true, false);

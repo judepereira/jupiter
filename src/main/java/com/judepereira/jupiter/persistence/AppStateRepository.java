@@ -3,6 +3,10 @@ package com.judepereira.jupiter.persistence;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.judepereira.jupiter.persistence.Persistence.McpOAuthConfiguration;
+import com.judepereira.jupiter.persistence.Persistence.McpOAuthCredentials;
 import com.judepereira.jupiter.security.TextEncryptor;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -30,6 +34,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 @RequiredArgsConstructor
 public class AppStateRepository {
+
+    private static final ObjectMapper MCP_OAUTH_JSON = JsonMapper.builder().addModule(new JavaTimeModule()).build();
 
     private final NamedParameterJdbcTemplate jdbc;
     private final TextEncryptor crypto;
@@ -647,6 +653,67 @@ public class AppStateRepository {
                         .addValue("headersJson", enc("mcp_servers", "headers_json", headersJson)));
     }
 
+    void replaceMcpOAuthConfiguration(long serverId, McpOAuthConfiguration oauth) {
+        if (oauth == null) {
+            jdbc.update("DELETE FROM mcp_server_oauth WHERE mcp_server_id = :serverId",
+                    new MapSqlParameterSource("serverId", serverId));
+            return;
+        }
+        jdbc.update("""
+                INSERT INTO mcp_server_oauth (mcp_server_id, version, client_id)
+                VALUES (:serverId, :version, :clientId)
+                ON CONFLICT (mcp_server_id) DO UPDATE SET
+                    version = excluded.version, client_id = excluded.client_id, credentials_json = NULL
+                """, mcpOAuthParams(serverId, oauth.version()).addValue("clientId",
+                crypto.encrypt(oauth.clientId(), mcpOAuthAad("client_id", serverId, oauth.version()))));
+    }
+
+    Optional<McpOAuthCredentials> loadMcpOAuthCredentials(long serverId, String version) {
+        return queryOne("""
+                SELECT credentials_json FROM mcp_server_oauth
+                WHERE mcp_server_id = :serverId AND version = :version AND credentials_json IS NOT NULL
+                """, mcpOAuthParams(serverId, version), (rs, rowNum) -> {
+            String json = crypto.decrypt(rs.getString("credentials_json"),
+                    mcpOAuthAad("credentials_json", serverId, version));
+            try {
+                return MCP_OAUTH_JSON.readValue(json, McpOAuthCredentials.class);
+            } catch (JsonProcessingException exception) {
+                // Jackson exceptions can include plaintext snippets.
+                throw new IllegalStateException("Unable to read MCP OAuth credentials");
+            }
+        });
+    }
+
+    boolean saveMcpOAuthCredentials(long serverId, String version, McpOAuthCredentials credentials) {
+        String json;
+        try {
+            json = MCP_OAUTH_JSON.writeValueAsString(credentials);
+        } catch (JsonProcessingException exception) {
+            throw new IllegalStateException("Unable to write MCP OAuth credentials");
+        }
+        return updateMcpOAuthCredentials(serverId, version,
+                crypto.encrypt(json, mcpOAuthAad("credentials_json", serverId, version)));
+    }
+
+    boolean clearMcpOAuthCredentials(long serverId, String version) {
+        return updateMcpOAuthCredentials(serverId, version, null);
+    }
+
+    private boolean updateMcpOAuthCredentials(long serverId, String version, String ciphertext) {
+        return jdbc.update("""
+                UPDATE mcp_server_oauth SET credentials_json = :ciphertext
+                WHERE mcp_server_id = :serverId AND version = :version
+                """, mcpOAuthParams(serverId, version).addValue("ciphertext", ciphertext)) != 0;
+    }
+
+    private static MapSqlParameterSource mcpOAuthParams(long serverId, String version) {
+        return new MapSqlParameterSource("serverId", serverId).addValue("version", version);
+    }
+
+    private static String mcpOAuthAad(String column, long serverId, String version) {
+        return "mcp_server_oauth." + column + ":" + serverId + ":" + version;
+    }
+
     void updateMcpServerDisabledTools(long mcpServerId, String disabledToolsJson) {
         jdbc.update("UPDATE mcp_servers SET disabled_tools_json = :disabledToolsJson WHERE id = :mcpServerId",
                 new MapSqlParameterSource().addValue("mcpServerId", mcpServerId).addValue("disabledToolsJson",
@@ -672,14 +739,20 @@ public class AppStateRepository {
         }
     }
 
+    private static final String MCP_SERVER_SELECT = """
+            SELECT ms.*, oauth.version AS oauth_version, oauth.client_id AS oauth_client_id
+            FROM mcp_servers ms
+            LEFT JOIN mcp_server_oauth oauth ON oauth.mcp_server_id = ms.id
+            """;
+
     Optional<McpServerRow> findMcpServer(long mcpServerId) {
-        return queryOne("SELECT * FROM mcp_servers WHERE id = :mcpServerId",
+        return queryOne(MCP_SERVER_SELECT + "WHERE ms.id = :mcpServerId",
                 new MapSqlParameterSource("mcpServerId", mcpServerId), this::mapMcpServer)
                 .map(this::attachMcpServerProjectIds);
     }
 
     List<McpServerRow> listMcpServers() {
-        var rows = jdbc.query("SELECT * FROM mcp_servers ORDER BY id ASC", new MapSqlParameterSource(),
+        var rows = jdbc.query(MCP_SERVER_SELECT + "ORDER BY ms.id ASC", new MapSqlParameterSource(),
                 this::mapMcpServer);
         rows.sort(Comparator.comparing(McpServerRow::name, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(McpServerRow::id));
@@ -687,9 +760,7 @@ public class AppStateRepository {
     }
 
     List<McpServerRow> listEnabledMcpServersByProject(long projectId) {
-        return attachMcpServerProjectIds(jdbc.query("""
-                SELECT ms.*
-                FROM mcp_servers ms
+        return attachMcpServerProjectIds(jdbc.query(MCP_SERVER_SELECT + """
                 JOIN project_mcp_servers pms ON pms.mcp_server_id = ms.id
                 WHERE pms.project_id = :projectId AND ms.enabled = TRUE
                 ORDER BY ms.id ASC
@@ -724,7 +795,7 @@ public class AppStateRepository {
         return rows.stream()
                 .map(row -> new McpServerRow(row.id(), row.name(), row.url(), row.enabled(), row.headersJson(),
                         row.disabledToolsJson(), row.createdAt(),
-                        List.copyOf(projectIdsByMcpServerId.getOrDefault(row.id(), List.of()))))
+                        List.copyOf(projectIdsByMcpServerId.getOrDefault(row.id(), List.of())), row.oauth()))
                 .toList();
     }
 
@@ -1613,11 +1684,17 @@ public class AppStateRepository {
     }
 
     private McpServerRow mapMcpServer(ResultSet rs, int rowNum) throws SQLException {
-        return new McpServerRow(rs.getLong("id"), dec("mcp_servers", "name", rs.getString("name")),
+        long serverId = rs.getLong("id");
+        String version = rs.getString("oauth_version");
+        McpOAuthConfiguration oauth = version == null
+                ? null
+                : new McpOAuthConfiguration(version,
+                        crypto.decrypt(rs.getString("oauth_client_id"), mcpOAuthAad("client_id", serverId, version)));
+        return new McpServerRow(serverId, dec("mcp_servers", "name", rs.getString("name")),
                 dec("mcp_servers", "url", rs.getString("url")), rs.getBoolean("enabled"),
                 dec("mcp_servers", "headers_json", rs.getString("headers_json")),
                 dec("mcp_servers", "disabled_tools_json", rs.getString("disabled_tools_json")),
-                timestampToInstant(rs.getTimestamp("created_at")), List.of());
+                timestampToInstant(rs.getTimestamp("created_at")), List.of(), oauth);
     }
 
     private SessionRow mapSession(ResultSet rs, int rowNum) throws SQLException {
@@ -1707,7 +1784,7 @@ public class AppStateRepository {
             String commandEnvironmentAllowlist) {
     }
     record McpServerRow(long id, String name, String url, boolean enabled, String headersJson, String disabledToolsJson,
-            Instant createdAt, List<Long> exposedProjectIds) {
+            Instant createdAt, List<Long> exposedProjectIds, McpOAuthConfiguration oauth) {
     }
     record WorkspaceRow(long id, long projectId, String name, String normalizedPath, long position, Instant createdAt,
             Instant lastOpenedAt, boolean unread, boolean inProgress) {

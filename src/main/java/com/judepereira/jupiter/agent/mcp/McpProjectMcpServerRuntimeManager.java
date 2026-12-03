@@ -18,7 +18,7 @@ import org.springframework.stereotype.Service;
 
 @Log4j2
 @Service
-public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRuntime.McpRuntimeListener {
+public class McpProjectMcpServerRuntimeManager {
     private final AppStateService appStateService;
     private final ApplicationEventPublisher applicationEventPublisher;
     private final McpClientFactory clientFactory;
@@ -109,6 +109,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
 
     private static int statusRank(McpRuntimeEvents.ConnectionStatus status) {
         return switch (status) {
+            case AUTHORIZATION_REQUIRED -> 4;
             case READY -> 3;
             case CONNECTING -> 2;
             case FAILED -> 1;
@@ -133,35 +134,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         }
     }
 
-    @Override
-    public void onStatusChanged(long serverId, McpRuntimeEvents.ConnectionStatus status, String message) {
-        ProjectRuntime runtime = findRuntime(serverId);
-        if (runtime == null) {
-            return;
-        }
-        applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpServerStatusChanged(runtime.projectId(),
-                serverId, runtime.serverName(serverId), status, message));
-    }
-
-    @Override
-    public void onToolsChanged(long serverId) {
-        ProjectRuntime runtime = findRuntime(serverId);
-        if (runtime == null || reloadingProjects.contains(runtime.projectId())) {
-            return;
-        }
-        applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpToolsChanged(runtime.projectId()));
-    }
-
-    private ProjectRuntime findRuntime(long serverId) {
-        for (ProjectRuntime runtime : runtimes.values()) {
-            if (runtime.containsServer(serverId)) {
-                return runtime;
-            }
-        }
-        return null;
-    }
-
-    private final class ProjectRuntime {
+    private final class ProjectRuntime implements McpProjectMcpServerRuntime.McpRuntimeListener {
         private final long projectId;
         private final Map<Long, McpProjectMcpServerRuntime> byServerId = new LinkedHashMap<>();
 
@@ -175,8 +148,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
             for (McpServerView server : servers) {
                 McpProjectMcpServerRuntime runtime = byServerId.get(server.id());
                 if (runtime == null) {
-                    runtime = McpProjectMcpServerRuntime.connect(server, env, templateResolver, clientFactory,
-                            McpProjectMcpServerRuntimeManager.this);
+                    runtime = McpProjectMcpServerRuntime.connect(server, env, templateResolver, clientFactory, this);
                 } else {
                     runtime.updateConfiguration(server, env);
                     runtime.reconnect();
@@ -201,17 +173,18 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
                     .toList();
         }
 
-        private boolean containsServer(long serverId) {
-            return byServerId.containsKey(serverId);
+        @Override
+        public void onStatusChanged(long serverId, String serverName, McpRuntimeEvents.ConnectionStatus status,
+                String message) {
+            applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpServerStatusChanged(projectId,
+                    serverId, serverName, status, message));
         }
 
-        private String serverName(long serverId) {
-            McpProjectMcpServerRuntime runtime = byServerId.get(serverId);
-            return runtime == null ? null : runtime.serverName();
-        }
-
-        private long projectId() {
-            return projectId;
+        @Override
+        public void onToolsChanged(long serverId) {
+            if (!reloadingProjects.contains(projectId)) {
+                applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpToolsChanged(projectId));
+            }
         }
 
         private McpProjectToolSnapshot snapshot() {

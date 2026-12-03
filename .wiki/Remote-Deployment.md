@@ -19,6 +19,25 @@ The default username is `jupiter`; change it with `JUPITER_HTTP_AUTH_USERNAME`.
 
 Authentication protects everything except `GET /health`.
 
+## Outbound MCP OAuth
+
+To authorize an outbound MCP server from **Settings → MCP Servers**, configure Jupiter's public callback URL in the
+application environment:
+
+```bash
+JUPITER_MCP_OAUTH_CALLBACK_URI=https://jupiter.example.com/ui/settings/mcp/oauth/callback
+```
+
+Use the externally reachable HTTPS URL and the exact callback path shown above. Register that same URL with the OAuth
+provider when required. For local development only, loopback HTTP callback URLs are also supported.
+
+The OAuth redirect must return to the same browser session that started authorization. Keep cookies enabled, and make
+sure your reverse proxy forwards them and routes the callback path to Jupiter. Jupiter's HTTP Basic authentication also
+protects the callback, while a reverse proxy's own Basic-auth/login challenge can prevent OAuth from completing.
+Configure a trusted access path that lets the browser's callback reach Jupiter with the session cookie intact; do not
+expose the callback or the rest of Jupiter to untrusted users. See [MCP Servers](MCP-Servers) for supported MCP server
+URLs and authentication modes.
+
 ## Reverse Proxy Requirements
 
 A TLS-terminating reverse proxy must support:

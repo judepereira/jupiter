@@ -42,6 +42,10 @@ public class HttpBasicAuthFilter implements Filter {
         if (isValid(authorization)) {
             chain.doFilter(request, response);
         } else {
+            if (McpOAuthCallbackConfig.CALLBACK_PATH.equals(httpRequest.getRequestURI())) {
+                httpResponse.setHeader("Cache-Control", "no-store");
+                httpResponse.setHeader("Referrer-Policy", "no-referrer");
+            }
             httpResponse.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             httpResponse.setHeader("WWW-Authenticate", CHALLENGE);
         }

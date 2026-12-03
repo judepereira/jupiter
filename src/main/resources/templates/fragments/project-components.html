@@ -219,6 +219,59 @@
                 th:value="${server == null or server.url == null ? '' : server.url}"
             ></label
         >
+        <div class="project-form-field">
+            <label class="settings-toggle">
+                <input type="checkbox" data-mcp-oauth-enabled th:checked="${server != null and server.oauth != null}">
+                <span>Use OAuth for this server</span>
+            </label>
+            <label class="project-form-field">
+                <span>OAuth client ID (optional)</span>
+                <input
+                    type="text"
+                    class="settings-mcp-url"
+                    data-mcp-oauth-client-id
+                    placeholder="Leave blank for dynamic registration"
+                    autocomplete="off"
+                    th:value="${server != null and server.oauth != null ? server.oauth.clientId : ''}"
+                >
+            </label>
+            <p class="settings-help-text">
+                OAuth requires an HTTPS server URL and cannot be used with an Authorization header. Apply the catalog
+                before connecting. Turning off OAuth or changing the server URL or client ID clears saved authorization
+                locally. Use Disconnect to attempt remote revocation first.
+            </p>
+            <div
+                th:if="${server != null and server.oauth != null}"
+                th:with="oauthStatus=${mcpOAuthStatuses.get(server.id)}, runtime=${discoveredMcpServers.get(server.id)}"
+            >
+                <p class="settings-help-text" th:switch="${oauthStatus}">
+                    <span
+                        th:case="'authorized'"
+                        th:text="${runtime != null and runtime.status != null and runtime.status.name() == 'AUTHORIZATION_REQUIRED' ? 'OAuth reauthorization required' : 'OAuth authorization saved'}"
+                    ></span>
+                    <span th:case="'notAuthorized'">OAuth authorization required</span>
+                    <span th:case="*">OAuth status unavailable</span>
+                </p>
+                <p class="settings-help-text" th:unless="${mcpOAuthCallbackConfigured}">
+                    Set <code>JUPITER_MCP_OAUTH_CALLBACK_URI</code> to enable browser authorization.
+                </p>
+                <button
+                    th:if="${mcpCsrf != null and mcpOAuthCallbackConfigured == true}"
+                    type="submit"
+                    class="btn btn-outline-primary btn-sm"
+                    th:attr="form=${'mcp-oauth-action-' + server.id}, formaction=@{/ui/settings/mcp/{id}/oauth/connect(id=${server.id})}"
+                    th:text="${oauthStatus == 'authorized' ? 'Reconnect' : 'Connect'}"
+                ></button>
+                <button
+                    th:if="${mcpCsrf != null and oauthStatus != 'notAuthorized'}"
+                    type="submit"
+                    class="btn btn-outline-danger btn-sm"
+                    th:attr="form=${'mcp-oauth-action-' + server.id}, formaction=@{/ui/settings/mcp/{id}/oauth/disconnect(id=${server.id})}"
+                >
+                    Disconnect
+                </button>
+            </div>
+        </div>
         <div class="project-form-field settings-mcp-projects-field">
             <span>Projects with access</span>
             <select class="settings-mcp-projects" data-mcp-server-projects multiple size="4">

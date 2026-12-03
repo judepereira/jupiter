@@ -5,7 +5,7 @@ public final class McpRuntimeEvents {
     }
 
     public enum ConnectionStatus {
-        CONNECTING, READY, FAILED, CLOSED
+        CONNECTING, READY, AUTHORIZATION_REQUIRED, FAILED, CLOSED
     }
 
     public record ProjectMcpRuntimeChanged(long projectId) {

@@ -64,7 +64,19 @@ public final class Persistence {
     }
 
     public record McpServerView(long id, String name, String url, boolean enabled, List<McpServerHeader> headers,
-            List<Long> exposedProjectIds, Set<String> disabledToolNames) {
+            List<Long> exposedProjectIds, Set<String> disabledToolNames, McpOAuthConfiguration oauth) {
+    }
+
+    public record McpOAuthConfiguration(String version, String clientId) {
+    }
+
+    public record McpOAuthCredentials(String resource, String issuer, String tokenEndpoint, String revocationEndpoint,
+            String clientId, String accessToken, String refreshToken, Instant expiresAt) {
+
+        @Override
+        public String toString() {
+            return "McpOAuthCredentials[redacted]";
+        }
     }
 
     public record WorkspaceView(long id, String name, String path, boolean unread, RailStatus railStatus) {

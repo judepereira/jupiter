@@ -11,6 +11,8 @@ import com.judepereira.jupiter.persistence.Persistence.*;
 import com.judepereira.jupiter.security.ProcessEnvironmentSanitizer;
 import com.judepereira.jupiter.ui.ActiveStreamRegistryService;
 import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -650,28 +652,80 @@ public class AppStateService {
     @Transactional
     public McpServerView createMcpServer(String name, String url, boolean enabled, List<McpServerHeader> headers,
             List<Long> exposedProjectIds) {
+        return createMcpServerWithAuth(name, url, enabled, headers, exposedProjectIds, false, null);
+    }
+
+    @Transactional
+    public McpServerView createMcpServerWithAuth(String name, String url, boolean enabled,
+            List<McpServerHeader> headers, List<Long> projectIds, boolean oauthEnabled, String oauthClientId) {
         String normalizedName = normalizeRequiredName(name, "MCP server name");
         String normalizedUrl = normalizeRequiredName(url, "MCP server URL");
-        Instant now = Instant.now();
-        long mcpServerId = repository.insertMcpServer(normalizedName, normalizedUrl, enabled,
-                json(normalizeMcpServerHeaders(headers)), now);
-        repository.replaceMcpServerProjectExposures(mcpServerId, normalizeProjectIds(exposedProjectIds));
-        return toMcpServerView(repository.findMcpServer(mcpServerId)
-                .orElseThrow(() -> new IllegalStateException("Missing MCP server " + mcpServerId)));
+        List<McpServerHeader> normalizedHeaders = normalizeMcpServerHeaders(headers);
+        if (oauthEnabled) {
+            validateMcpOAuthConfiguration(normalizedUrl, normalizedHeaders);
+        }
+        long serverId = repository.insertMcpServer(normalizedName, normalizedUrl, enabled, json(normalizedHeaders),
+                Instant.now());
+        if (oauthEnabled) {
+            repository.replaceMcpOAuthConfiguration(serverId, newMcpOAuthConfiguration(normalizeName(oauthClientId)));
+        }
+        repository.replaceMcpServerProjectExposures(serverId, normalizeProjectIds(projectIds));
+        return loadMcpServer(serverId);
     }
 
     @Transactional
     public McpServerView updateMcpServer(long mcpServerId, String name, String url, boolean enabled,
             List<McpServerHeader> headers, List<Long> exposedProjectIds) {
-        repository.findMcpServer(mcpServerId)
-                .orElseThrow(() -> new IllegalStateException("Missing MCP server " + mcpServerId));
+        return updateMcpServerWithAuth(mcpServerId, name, url, enabled, headers, exposedProjectIds, false, null);
+    }
+
+    @Transactional
+    public McpServerView updateMcpServerWithAuth(long id, String name, String url, boolean enabled,
+            List<McpServerHeader> headers, List<Long> projectIds, boolean oauthEnabled, String oauthClientId) {
         String normalizedName = normalizeRequiredName(name, "MCP server name");
         String normalizedUrl = normalizeRequiredName(url, "MCP server URL");
-        repository.updateMcpServer(mcpServerId, normalizedName, normalizedUrl, enabled,
-                json(normalizeMcpServerHeaders(headers)));
-        repository.replaceMcpServerProjectExposures(mcpServerId, normalizeProjectIds(exposedProjectIds));
-        return toMcpServerView(repository.findMcpServer(mcpServerId)
-                .orElseThrow(() -> new IllegalStateException("Missing MCP server " + mcpServerId)));
+        List<McpServerHeader> normalizedHeaders = normalizeMcpServerHeaders(headers);
+        if (oauthEnabled) {
+            validateMcpOAuthConfiguration(normalizedUrl, normalizedHeaders);
+        }
+        var current = requireMcpServer(id);
+        var oauth = current.oauth();
+        repository.updateMcpServer(id, normalizedName, normalizedUrl, enabled, json(normalizedHeaders));
+        if (oauthEnabled) {
+            String clientId = normalizeName(oauthClientId);
+            if (oauth == null || !Objects.equals(oauth.clientId(), clientId) || !current.url().equals(normalizedUrl)) {
+                repository.replaceMcpOAuthConfiguration(id, newMcpOAuthConfiguration(clientId));
+            }
+        } else if (oauth != null) {
+            repository.replaceMcpOAuthConfiguration(id, null);
+        }
+        repository.replaceMcpServerProjectExposures(id, normalizeProjectIds(projectIds));
+        return loadMcpServer(id);
+    }
+
+    @Transactional(readOnly = true)
+    public McpServerView loadMcpServer(long serverId) {
+        return toMcpServerView(requireMcpServer(serverId));
+    }
+
+    private AppStateRepository.McpServerRow requireMcpServer(long serverId) {
+        return repository.findMcpServer(serverId)
+                .orElseThrow(() -> new IllegalStateException("Missing MCP server " + serverId));
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<McpOAuthCredentials> loadMcpOAuthCredentials(long serverId, String version) {
+        return repository.loadMcpOAuthCredentials(serverId, version);
+    }
+
+    @Transactional
+    public boolean saveMcpOAuthCredentials(long serverId, String version, McpOAuthCredentials credentials) {
+        return repository.saveMcpOAuthCredentials(serverId, version, Objects.requireNonNull(credentials));
+    }
+
+    @Transactional
+    public boolean clearMcpOAuthCredentials(long serverId, String version) {
+        return repository.clearMcpOAuthCredentials(serverId, version);
     }
 
     @Transactional
@@ -1950,6 +2004,28 @@ public class AppStateService {
         return List.copyOf(deduped.values());
     }
 
+    private static McpOAuthConfiguration newMcpOAuthConfiguration(String clientId) {
+        return new McpOAuthConfiguration(UUID.randomUUID().toString(), clientId);
+    }
+
+    private static void validateMcpOAuthConfiguration(String url, List<McpServerHeader> headers) {
+        String message = "MCP OAuth requires an absolute HTTPS URL without user info, a fragment, or placeholders";
+        URI resource;
+        try {
+            resource = new URI(url);
+        } catch (URISyntaxException exception) {
+            throw new IllegalArgumentException(message);
+        }
+        if (!"https".equalsIgnoreCase(resource.getScheme()) || resource.getHost() == null
+                || resource.getRawUserInfo() != null || resource.getRawFragment() != null
+                || resource.getSchemeSpecificPart().contains("${")) {
+            throw new IllegalArgumentException(message);
+        }
+        if (headers.stream().anyMatch(header -> "Authorization".equalsIgnoreCase(header.name()))) {
+            throw new IllegalArgumentException("MCP OAuth cannot be combined with a configured Authorization header");
+        }
+    }
+
     private List<McpServerHeader> normalizeMcpServerHeaders(List<McpServerHeader> headers) {
         if (headers == null || headers.isEmpty()) {
             return List.of();
@@ -2154,7 +2230,7 @@ public class AppStateService {
 
     private McpServerView toMcpServerView(AppStateRepository.McpServerRow row) {
         return new McpServerView(row.id(), row.name(), row.url(), row.enabled(), mcpServerHeaders(row.headersJson()),
-                row.exposedProjectIds(), disabledMcpToolNames(row.disabledToolsJson()));
+                row.exposedProjectIds(), disabledMcpToolNames(row.disabledToolsJson()), row.oauth());
     }
 
     private Set<String> disabledMcpToolNames(String value) {
