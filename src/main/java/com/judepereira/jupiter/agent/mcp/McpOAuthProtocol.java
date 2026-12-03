@@ -24,6 +24,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.springaicommunity.mcp.security.client.sync.oauth2.metadata.ProtectedResourceMetadata;
+import org.springaicommunity.mcp.security.client.sync.oauth2.metadata.WwwAuthenticateParameters;
+import org.springaicommunity.mcp.security.client.sync.oauth2.registration.DynamicClientRegistrationRequest;
+import org.springaicommunity.mcp.security.client.sync.oauth2.registration.DynamicClientRegistrationService;
 import org.springframework.security.oauth2.client.endpoint.AbstractOAuth2AuthorizationGrantRequest;
 import org.springframework.security.oauth2.client.endpoint.OAuth2AccessTokenResponseClient;
 import org.springframework.security.oauth2.client.endpoint.OAuth2AuthorizationCodeGrantRequest;
@@ -39,6 +43,7 @@ import org.springframework.security.oauth2.core.OAuth2RefreshToken;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationExchange;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationResponse;
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationResponseType;
 import org.springframework.security.oauth2.core.endpoint.PkceParameterNames;
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter;
 import org.springframework.stereotype.Component;
@@ -52,18 +57,17 @@ final class McpOAuthProtocol {
     private static final String FORM = "application/x-www-form-urlencoded";
     private static final int MAX_BODY = 128 * 1024;
     private static final Pattern BEARER_TOKEN = Pattern.compile("[A-Za-z0-9._~+/\\-]+=*");
-    private static final String HTTP_TOKEN = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
-    private static final Pattern CHALLENGE_PARAM = Pattern.compile(
-            "(" + HTTP_TOKEN + ")[ \\t]*=[ \\t]*(?:\"([^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+)\"|(" + HTTP_TOKEN + "))");
     private static final Set<String> PERMANENT_ERRORS = Set.of("invalid_grant", "invalid_client", "unauthorized_client",
             "invalid_scope", "invalid_token", "unsupported_grant_type", "invalid_target");
     private static final Set<String> AUTHORIZE_PARAMS = Set.of("response_type", "client_id", "redirect_uri", "state",
             "code_challenge", "code_challenge_method", "resource", "scope", "response_mode", "request", "request_uri");
 
     private final ObjectMapper json;
+    private final ObjectMapper libraryMetadataJson;
     private final McpOAuthHttp http;
     private final OAuth2AccessTokenResponseClient<OAuth2AuthorizationCodeGrantRequest> authorizationCodeClient;
     private final OAuth2AccessTokenResponseClient<OAuth2RefreshTokenGrantRequest> refreshTokenClient;
+    private final DynamicClientRegistrationService registrationService;
 
     McpOAuthProtocol(ObjectMapper mapper, McpOAuthHttp http, RestClient.Builder restClientBuilder) {
         this.json = mapper.copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
@@ -73,7 +77,10 @@ final class McpOAuthProtocol {
                 .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
                 .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
         this.json.coercionConfigFor(LogicalType.Integer).setCoercion(CoercionInputShape.String, CoercionAction.Fail);
+        this.libraryMetadataJson = this.json.copy();
+        this.libraryMetadataJson.addMixIn(ProtectedResourceMetadata.class, ProtectedResourceMetadataJson.class);
         this.http = http;
+        this.registrationService = new DynamicClientRegistrationService();
         RestClient restClient = restClientBuilder.clone().configureMessageConverters(
                 converters -> converters.addCustomConverter(new OAuth2AccessTokenResponseHttpMessageConverter()))
                 .defaultStatusHandler(new OAuth2ErrorResponseErrorHandler()).build();
@@ -117,10 +124,12 @@ final class McpOAuthProtocol {
 
     Discovery discover(URI resource, String challenge) {
         https(resource);
-        BearerChallenge bearer = parseChallenge(challenge);
+        WwwAuthenticateParameters bearer = challenge == null || challenge.isBlank()
+                ? null
+                : WwwAuthenticateParameters.parse(challenge);
         List<URI> locations = new ArrayList<>();
-        if (bearer.metadata() != null) {
-            locations.add(sameOrigin(resource, https(bearer.metadata())));
+        if (bearer != null && bearer.getResourceMetadata() != null) {
+            locations.add(sameOrigin(resource, https(bearer.getResourceMetadata())));
         }
         String wellKnown = origin(resource) + "/.well-known/oauth-protected-resource";
         String resourcePath = metadataPath(resource);
@@ -128,16 +137,14 @@ final class McpOAuthProtocol {
             locations.add(URI.create(wellKnown + resourcePath));
         }
         locations.add(URI.create(wellKnown));
-        ResourceMetadata protectedResource = metadata(locations, ResourceMetadata.class);
-        if (!resource.toString().equals(protectedResource.resource()) || protectedResource.issuers() == null
-                || protectedResource.issuers().isEmpty()) {
+        ProtectedResourceMetadata protectedResource = metadata(locations, ProtectedResourceMetadata.class);
+        if (!resource.toString().equals(protectedResource.resource())
+                || protectedResource.authorizationServers() == null
+                || protectedResource.authorizationServers().isEmpty()) {
             throw failure("OAuth protected resource metadata does not identify the configured resource and issuer.");
         }
 
-        if (protectedResource.bearerMethods() != null && !supports(protectedResource.bearerMethods(), "header")) {
-            throw failure("OAuth protected resource does not support bearer tokens in the Authorization header.");
-        }
-        URI issuer = issuer(protectedResource.issuers().getFirst());
+        URI issuer = issuer(protectedResource.authorizationServers().getFirst());
         String path = metadataPath(issuer);
         String base = origin(issuer);
         List<URI> issuerLocations = List.of(URI.create(base + "/.well-known/oauth-authorization-server" + path),
@@ -162,12 +169,13 @@ final class McpOAuthProtocol {
                 || (server.revocationAuthMethods() != null && !supports(server.revocationAuthMethods(), "none"))
                         ? null
                         : sameOrigin(issuer, https(server.revocationEndpoint()));
-        String scope = bearer.scope();
-        if (scope == null && protectedResource.scopes() != null && !protectedResource.scopes().isEmpty()) {
-            if (protectedResource.scopes().stream().anyMatch(value -> !scopeToken(value))) {
+        String scope = bearer == null ? null : bearer.getScope();
+        if (scope == null && protectedResource.scopesSupported() != null
+                && !protectedResource.scopesSupported().isEmpty()) {
+            if (protectedResource.scopesSupported().stream().anyMatch(value -> !scopeToken(value))) {
                 throw failure("OAuth protected resource metadata contains invalid scopes.");
             }
-            scope = String.join(" ", protectedResource.scopes());
+            scope = String.join(" ", protectedResource.scopesSupported());
         }
         return new Discovery(resource, issuer, authorization, token, registration, revocation, scope,
                 supports(server.grants(), "refresh_token"));
@@ -180,26 +188,25 @@ final class McpOAuthProtocol {
         }
         String redirect = redirect(redirectUri);
         URI endpoint = sameOrigin(issuer(discovery.issuer()), https(discovery.registrationEndpoint()));
-        byte[] request;
+        List<AuthorizationGrantType> grants = discovery.refreshGrantSupported()
+                ? List.of(AuthorizationGrantType.AUTHORIZATION_CODE, AuthorizationGrantType.REFRESH_TOKEN)
+                : List.of(AuthorizationGrantType.AUTHORIZATION_CODE);
+        var request = DynamicClientRegistrationRequest.builder().redirectUris(List.of(redirect))
+                .tokenEndpointAuthMethod(ClientAuthenticationMethod.NONE).clientName("Jupiter").grantTypes(grants)
+                .responseTypes(List.of(new OAuth2AuthorizationResponseType("code"))).build();
         try {
-            List<String> grants = discovery.refreshGrantSupported()
-                    ? List.of("authorization_code", "refresh_token")
-                    : List.of("authorization_code");
-            request = json.writeValueAsBytes(
-                    new ClientRegistration(List.of(redirect), "none", "Jupiter", grants, List.of("code")));
-        } catch (IOException e) {
-            throw failure("Could not prepare OAuth client registration.");
-        }
-        McpOAuthHttp.Response response = send(endpoint, JSON, request);
-        if (!successful(response)) {
+            var client = registrationService.register(request, endpoint.toString());
+            if (client.clientSecret() != null
+                    || (client.tokenEndpointAuthMethod() != null && !"none".equals(client.tokenEndpointAuthMethod()))
+                    || (client.redirectUris() != null && !client.redirectUris().equals(List.of(redirect)))) {
+                throw failure("OAuth issuer did not register the requested public client.");
+            }
+            return new RegisteredClient(required(client.clientId()));
+        } catch (Failure e) {
+            throw e;
+        } catch (RuntimeException e) {
             throw failure("OAuth issuer rejected public client registration.");
         }
-        ClientRegistrationResponse client = decode(response, ClientRegistrationResponse.class);
-        if (client.clientSecret() != null || (client.authMethod() != null && !"none".equals(client.authMethod()))
-                || (client.redirectUris() != null && !client.redirectUris().equals(List.of(redirect)))) {
-            throw failure("OAuth issuer did not register the requested public client.");
-        }
-        return new RegisteredClient(required(client.clientId()));
     }
 
     URI authorizationUri(Discovery discovery, String clientId, URI redirectUri, String state, String codeChallenge) {
@@ -338,6 +345,15 @@ final class McpOAuthProtocol {
         for (URI location : locations.stream().distinct().toList()) {
             McpOAuthHttp.Response response = send(location, null, null);
             if (successful(response)) {
+                if (type == ProtectedResourceMetadata.class) {
+                    ProtectedResourceSecurityMetadata security = decode(response,
+                            ProtectedResourceSecurityMetadata.class);
+                    if (security.bearerMethods() != null && !supports(security.bearerMethods(), "header")) {
+                        throw failure(
+                                "OAuth protected resource does not support bearer tokens in the Authorization header.");
+                    }
+                    return decode(response, type, libraryMetadataJson);
+                }
                 return decode(response, type);
             }
             if (response.status() != 404 && response.status() != 410) {
@@ -367,8 +383,12 @@ final class McpOAuthProtocol {
     }
 
     private <T> T decode(McpOAuthHttp.Response response, Class<T> type) {
+        return decode(response, type, json);
+    }
+
+    private <T> T decode(McpOAuthHttp.Response response, Class<T> type, ObjectMapper mapper) {
         try {
-            T decoded = json.readValue(response.body(), type);
+            T decoded = mapper.readValue(response.body(), type);
             if (decoded != null) {
                 return decoded;
             }
@@ -482,96 +502,23 @@ final class McpOAuthProtocol {
         return new Failure(message, false);
     }
 
-    private static BearerChallenge parseChallenge(String challenge) {
-        if (challenge == null || challenge.isBlank()) {
-            return new BearerChallenge(null, null);
-        }
-        if (challenge.length() > 16384 || challenge.chars().anyMatch(c -> c != '\t' && Character.isISOControl(c))) {
-            throw failure("Invalid OAuth authentication challenge.");
-        }
-        String metadata = null;
-        String scope = null;
-        boolean bearer = false;
-        for (String item : challengeItems(challenge)) {
-            var parameter = CHALLENGE_PARAM.matcher(item);
-            if (!parameter.matches()) {
-                int space = 0;
-                while (space < item.length() && !Character.isWhitespace(item.charAt(space))) {
-                    space++;
-                }
-                bearer = "Bearer".equalsIgnoreCase(item.substring(0, space));
-                if (!bearer || space == item.length()) {
-                    continue;
-                }
-                parameter = CHALLENGE_PARAM.matcher(item.substring(space).strip());
-                if (!parameter.matches()) {
-                    if (item.substring(space).strip().matches("[A-Za-z0-9._~+/-]+=*")) {
-                        bearer = false;
-                        continue;
-                    }
-                    throw failure("Invalid OAuth bearer challenge.");
-                }
-            }
-            if (!bearer) {
-                continue;
-            }
-            String value = parameter.group(2) == null
-                    ? parameter.group(3)
-                    : parameter.group(2).replaceAll("\\\\(.)", "$1");
-            switch (parameter.group(1).toLowerCase(Locale.ROOT)) {
-                case "resource_metadata" -> {
-                    if (metadata != null || value.isBlank()) {
-                        throw failure("Invalid OAuth resource metadata challenge parameter.");
-                    }
-                    metadata = value;
-                }
-                case "scope" -> {
-                    if (scope != null || !Arrays.stream(value.split(" ", -1)).allMatch(McpOAuthProtocol::scopeToken)) {
-                        throw failure("Invalid OAuth scope challenge parameter.");
-                    }
-                    scope = value;
-                }
-                default -> {
-                }
-            }
-        }
-        return new BearerChallenge(metadata, scope);
-    }
-
-    private static List<String> challengeItems(String challenge) {
-        List<String> items = new ArrayList<>();
-        boolean quoted = false;
-        int start = 0;
-        for (int i = 0; i < challenge.length(); i++) {
-            char c = challenge.charAt(i);
-            if (quoted && c == '\\') {
-                i++;
-            } else if (c == '"') {
-                quoted = !quoted;
-            } else if (!quoted && c == ',') {
-                items.add(challenge.substring(start, i).strip());
-                start = i + 1;
-            }
-        }
-        if (quoted) {
-            throw failure("Invalid OAuth authentication challenge quoting.");
-        }
-        items.add(challenge.substring(start).strip());
-        return items;
-    }
-
     private static boolean scopeToken(String value) {
         return value != null && !value.isEmpty()
                 && value.chars().allMatch(c -> c >= 0x21 && c <= 0x7e && c != '"' && c != '\\');
     }
 
-    private record BearerChallenge(String metadata, String scope) {
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record ProtectedResourceSecurityMetadata(
+            @JsonProperty("bearer_methods_supported") List<String> bearerMethods) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record ResourceMetadata(String resource, @JsonProperty("authorization_servers") List<String> issuers,
-            @JsonProperty("scopes_supported") List<String> scopes,
-            @JsonProperty("bearer_methods_supported") List<String> bearerMethods) {
+    private abstract static class ProtectedResourceMetadataJson {
+        @JsonProperty("authorization_servers")
+        abstract List<String> authorizationServers();
+
+        @JsonProperty("scopes_supported")
+        abstract List<String> scopesSupported();
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

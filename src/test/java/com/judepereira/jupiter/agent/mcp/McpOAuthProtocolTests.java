@@ -78,6 +78,29 @@ class McpOAuthProtocolTests {
     }
 
     @Test
+    void accepts_protected_resource_metadata_without_optional_bearer_methods() {
+        Queue<McpOAuthHttp.Response> responses = new ArrayDeque<>();
+        responses.add(json(200, RESOURCE_META));
+        responses.add(json(200, SERVER_META));
+        McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> responses.remove(),
+                RestClient.builder());
+
+        var discovery = protocol.discover(RESOURCE, null);
+
+        assertEquals(URI.create("https://auth.example.test/tenant"), discovery.issuer());
+    }
+
+    @Test
+    void rejects_explicitly_unsupported_bearer_methods() {
+        String metadata = RESOURCE_META.substring(0, RESOURCE_META.length() - 1)
+                + ",\"bearer_methods_supported\":[\"body\"]}";
+        McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, metadata),
+                RestClient.builder());
+
+        assertThrows(McpOAuthProtocol.Failure.class, () -> protocol.discover(RESOURCE, null));
+    }
+
+    @Test
     void rejects_cross_origin_metadata_endpoint_without_requesting_it() {
         Queue<McpOAuthHttp.Response> responses = new ArrayDeque<>();
         responses.add(json(200, RESOURCE_META));
