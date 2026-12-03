@@ -17,13 +17,34 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.springframework.security.oauth2.client.endpoint.AbstractOAuth2AuthorizationGrantRequest;
+import org.springframework.security.oauth2.client.endpoint.OAuth2AccessTokenResponseClient;
+import org.springframework.security.oauth2.client.endpoint.OAuth2AuthorizationCodeGrantRequest;
+import org.springframework.security.oauth2.client.endpoint.OAuth2RefreshTokenGrantRequest;
+import org.springframework.security.oauth2.client.endpoint.RestClientAuthorizationCodeTokenResponseClient;
+import org.springframework.security.oauth2.client.endpoint.RestClientRefreshTokenTokenResponseClient;
+import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorHandler;
+import org.springframework.security.oauth2.core.AuthorizationGrantType;
+import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
+import org.springframework.security.oauth2.core.OAuth2AccessToken;
+import org.springframework.security.oauth2.core.OAuth2AuthorizationException;
+import org.springframework.security.oauth2.core.OAuth2RefreshToken;
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationExchange;
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationResponse;
+import org.springframework.security.oauth2.core.endpoint.PkceParameterNames;
+import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter;
 import org.springframework.stereotype.Component;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.RestClient;
 
 @Component
 final class McpOAuthProtocol {
@@ -41,8 +62,10 @@ final class McpOAuthProtocol {
 
     private final ObjectMapper json;
     private final McpOAuthHttp http;
+    private final OAuth2AccessTokenResponseClient<OAuth2AuthorizationCodeGrantRequest> authorizationCodeClient;
+    private final OAuth2AccessTokenResponseClient<OAuth2RefreshTokenGrantRequest> refreshTokenClient;
 
-    McpOAuthProtocol(ObjectMapper mapper, McpOAuthHttp http) {
+    McpOAuthProtocol(ObjectMapper mapper, McpOAuthHttp http, RestClient.Builder restClientBuilder) {
         this.json = mapper.copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
@@ -51,6 +74,17 @@ final class McpOAuthProtocol {
                 .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
         this.json.coercionConfigFor(LogicalType.Integer).setCoercion(CoercionInputShape.String, CoercionAction.Fail);
         this.http = http;
+        RestClient restClient = restClientBuilder.clone().configureMessageConverters(
+                converters -> converters.addCustomConverter(new OAuth2AccessTokenResponseHttpMessageConverter()))
+                .defaultStatusHandler(new OAuth2ErrorResponseErrorHandler()).build();
+        RestClientAuthorizationCodeTokenResponseClient codeClient = new RestClientAuthorizationCodeTokenResponseClient();
+        codeClient.setRestClient(restClient);
+        codeClient.addParametersConverter(McpOAuthProtocol::resourceParameter);
+        RestClientRefreshTokenTokenResponseClient refreshClient = new RestClientRefreshTokenTokenResponseClient();
+        refreshClient.setRestClient(restClient);
+        refreshClient.addParametersConverter(McpOAuthProtocol::resourceParameter);
+        this.authorizationCodeClient = codeClient;
+        this.refreshTokenClient = refreshClient;
     }
 
     record Discovery(URI resource, URI issuer, URI authorizationEndpoint, URI tokenEndpoint, URI registrationEndpoint,
@@ -174,33 +208,106 @@ final class McpOAuthProtocol {
         if (codeChallenge == null || !codeChallenge.matches("[A-Za-z0-9_-]{43}")) {
             throw failure("Invalid OAuth S256 code challenge.");
         }
-        String query = form(Map.of("response_type", "code", "client_id", required(clientId), "redirect_uri",
-                redirect(redirectUri), "state", required(state), "code_challenge", codeChallenge,
-                "code_challenge_method", "S256", "resource", https(discovery.resource()).toString()));
+        var parameters = new LinkedHashMap<String, Object>();
+        parameters.put(PkceParameterNames.CODE_CHALLENGE, codeChallenge);
+        parameters.put(PkceParameterNames.CODE_CHALLENGE_METHOD, "S256");
+        parameters.put("resource", https(discovery.resource()).toString());
+        OAuth2AuthorizationRequest.Builder request = OAuth2AuthorizationRequest.authorizationCode()
+                .authorizationUri(endpoint.toString()).clientId(required(clientId)).redirectUri(redirect(redirectUri))
+                .state(required(state)).additionalParameters(parameters);
         if (discovery.scope() != null) {
-            query += "&" + form(Map.of("scope", discovery.scope()));
+            request.scopes(Arrays.stream(discovery.scope().split(" ")).collect(Collectors.toSet()));
         }
-        String separator = endpoint.getRawQuery() == null ? "?" : endpoint.getRawQuery().isEmpty() ? "" : "&";
-        return URI.create(endpoint.toASCIIString() + separator + query);
+        return URI.create(request.build().getAuthorizationRequestUri());
     }
 
     McpOAuthCredentials exchange(Discovery discovery, String clientId, URI redirectUri, String code, String verifier) {
         if (verifier == null || !verifier.matches("[A-Za-z0-9._~-]{43,128}")) {
             throw failure("Invalid OAuth PKCE verifier.");
         }
-        return requestToken(
-                new McpOAuthCredentials(https(discovery.resource()).toString(), discovery.issuer().toString(),
-                        discovery.tokenEndpoint().toString(), string(discovery.revocationEndpoint()),
-                        required(clientId), null, null, null),
-                Map.of("grant_type", "authorization_code", "code", required(code), "redirect_uri",
-                        redirect(redirectUri), "code_verifier", verifier));
+        McpOAuthCredentials previous = new McpOAuthCredentials(https(discovery.resource()).toString(),
+                discovery.issuer().toString(), discovery.tokenEndpoint().toString(),
+                string(discovery.revocationEndpoint()), required(clientId), null, null, null);
+        var registration = registration(previous, redirectUri);
+        OAuth2AuthorizationRequest authorizationRequest = OAuth2AuthorizationRequest.authorizationCode()
+                .authorizationUri(discovery.authorizationEndpoint().toString()).clientId(clientId)
+                .redirectUri(redirect(redirectUri)).state("mcp-oauth-token-exchange")
+                .attributes(Map.of(PkceParameterNames.CODE_VERIFIER, verifier)).build();
+        OAuth2AuthorizationResponse authorizationResponse = OAuth2AuthorizationResponse.success(required(code))
+                .redirectUri(redirect(redirectUri)).state(authorizationRequest.getState()).build();
+        OAuth2AuthorizationExchange exchange = new OAuth2AuthorizationExchange(authorizationRequest,
+                authorizationResponse);
+        try {
+            var response = authorizationCodeClient
+                    .getTokenResponse(new OAuth2AuthorizationCodeGrantRequest(registration, exchange));
+            return credentials(previous, response.getAccessToken(), response.getRefreshToken());
+        } catch (Failure e) {
+            throw e;
+        } catch (OAuth2AuthorizationException e) {
+            throw tokenFailure(e);
+        } catch (RuntimeException e) {
+            throw new Failure("OAuth token request failed.", false);
+        }
+    }
+
+    private static <T extends AbstractOAuth2AuthorizationGrantRequest> MultiValueMap<String, String> resourceParameter(
+            T request) {
+        var parameters = new LinkedMultiValueMap<String, String>();
+        parameters.add("resource", request.getClientRegistration().getProviderDetails().getConfigurationMetadata()
+                .get("resource").toString());
+        return parameters;
+    }
+
+    private org.springframework.security.oauth2.client.registration.ClientRegistration registration(
+            McpOAuthCredentials credentials, URI redirectUri) {
+        return org.springframework.security.oauth2.client.registration.ClientRegistration.withRegistrationId("mcp")
+                .clientId(required(credentials.clientId())).clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+                .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).redirectUri(redirect(redirectUri))
+                .authorizationUri(credentials.issuer()).tokenUri(credentials.tokenEndpoint())
+                .providerConfigurationMetadata(Map.of("resource", https(URI.create(credentials.resource())).toString()))
+                .build();
+    }
+
+    private void validateTokenEndpoint(McpOAuthCredentials credentials) {
+        URI issuer = issuer(credentials.issuer());
+        sameOrigin(issuer, https(URI.create(credentials.tokenEndpoint())));
+        if (credentials.revocationEndpoint() != null) {
+            sameOrigin(issuer, https(URI.create(credentials.revocationEndpoint())));
+        }
+    }
+
+    private McpOAuthCredentials credentials(McpOAuthCredentials previous, OAuth2AccessToken access,
+            OAuth2RefreshToken refresh) {
+        if (access == null || access.getTokenType() != OAuth2AccessToken.TokenType.BEARER
+                || access.getTokenValue() == null || access.getTokenValue().length() > 16384
+                || !BEARER_TOKEN.matcher(access.getTokenValue()).matches() || (refresh != null
+                        && (refresh.getTokenValue().isBlank() || refresh.getTokenValue().length() > 16384))) {
+            throw failure("OAuth issuer returned unusable bearer credentials.");
+        }
+        return new McpOAuthCredentials(previous.resource(), previous.issuer(), previous.tokenEndpoint(),
+                previous.revocationEndpoint(), previous.clientId(), access.getTokenValue(),
+                refresh == null ? previous.refreshToken() : refresh.getTokenValue(), access.getExpiresAt());
     }
 
     McpOAuthCredentials refresh(McpOAuthCredentials previous) {
         if (previous.refreshToken() == null || previous.refreshToken().isBlank()) {
             throw new Failure("OAuth credentials have no refresh token; authorize again.", true);
         }
-        return requestToken(previous, Map.of("grant_type", "refresh_token", "refresh_token", previous.refreshToken()));
+        try {
+            validateTokenEndpoint(previous);
+            var registration = registration(previous, URI.create("http://localhost/callback"));
+            var access = new OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER, "placeholder", Instant.EPOCH, null);
+            var refresh = new OAuth2RefreshToken(previous.refreshToken(), Instant.EPOCH);
+            var response = refreshTokenClient
+                    .getTokenResponse(new OAuth2RefreshTokenGrantRequest(registration, access, refresh));
+            return credentials(previous, response.getAccessToken(), response.getRefreshToken());
+        } catch (OAuth2AuthorizationException e) {
+            throw tokenFailure(e);
+        } catch (Failure e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new Failure("OAuth token request failed.", false);
+        }
     }
 
     void revoke(McpOAuthCredentials previous) {
@@ -220,41 +327,11 @@ final class McpOAuthProtocol {
         }
     }
 
-    private McpOAuthCredentials requestToken(McpOAuthCredentials previous, Map<String, String> grant) {
-        URI issuer = issuer(previous.issuer());
-        URI endpoint = sameOrigin(issuer, https(previous.tokenEndpoint()));
-        if (previous.revocationEndpoint() != null) {
-            sameOrigin(issuer, https(previous.revocationEndpoint()));
-        }
-        String request = form(grant) + "&" + form(
-                Map.of("client_id", required(previous.clientId()), "resource", https(previous.resource()).toString()));
-        McpOAuthHttp.Response response = send(endpoint, FORM, request.getBytes(StandardCharsets.UTF_8));
-        if (!successful(response)) {
-            boolean permanent = false;
-            if (response.status() == 400 || response.status() == 401 || response.status() == 403) {
-                try {
-                    String error = decode(response, ErrorResponse.class).error();
-                    permanent = error != null && PERMANENT_ERRORS.contains(error);
-                } catch (Failure ignored) {
-                    // A non-OAuth error response does not justify discarding a refresh token.
-                }
-            }
-            throw new Failure(
-                    permanent ? "OAuth issuer rejected the grant; authorize again." : "OAuth token request failed.",
-                    permanent);
-        }
-        TokenResponse token = decode(response, TokenResponse.class);
-        if (!"Bearer".equalsIgnoreCase(token.type()) || token.accessToken() == null
-                || token.accessToken().length() > 16384 || !BEARER_TOKEN.matcher(token.accessToken()).matches()
-                || (token.refreshToken() != null
-                        && (token.refreshToken().isBlank() || token.refreshToken().length() > 16384))
-                || (token.expiresIn() != null && (token.expiresIn() < 0 || token.expiresIn() > Integer.MAX_VALUE))) {
-            throw failure("OAuth issuer returned unusable bearer credentials.");
-        }
-        return new McpOAuthCredentials(previous.resource(), previous.issuer(), previous.tokenEndpoint(),
-                previous.revocationEndpoint(), previous.clientId(), token.accessToken(),
-                token.refreshToken() == null ? previous.refreshToken() : token.refreshToken(),
-                token.expiresIn() == null ? null : Instant.now().plusSeconds(token.expiresIn()));
+    private static Failure tokenFailure(OAuth2AuthorizationException exception) {
+        boolean permanent = PERMANENT_ERRORS.contains(exception.getError().getErrorCode());
+        return new Failure(
+                permanent ? "OAuth issuer rejected the grant; authorize again." : "OAuth token request failed.",
+                permanent);
     }
 
     private <T> T metadata(List<URI> locations, Class<T> type) {
@@ -521,13 +598,4 @@ final class McpOAuthProtocol {
             @JsonProperty("redirect_uris") List<String> redirectUris) {
     }
 
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    private record TokenResponse(@JsonProperty("access_token") String accessToken,
-            @JsonProperty("token_type") String type, @JsonProperty("refresh_token") String refreshToken,
-            @JsonProperty("expires_in") Long expiresIn) {
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    private record ErrorResponse(String error) {
-    }
 }

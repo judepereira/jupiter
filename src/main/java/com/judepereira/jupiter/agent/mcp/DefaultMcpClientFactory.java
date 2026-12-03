@@ -21,6 +21,7 @@ final class DefaultMcpClientFactory implements McpClientFactory {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
     private final McpOAuthService oauth;
+    private final McpOAuthHttpsTransport oauthTransport;
 
     @Override
     public McpClient create(String clientKey, String url, Map<String, String> headers, McpClientListener listener) {
@@ -39,7 +40,7 @@ final class DefaultMcpClientFactory implements McpClientFactory {
                         .httpClientBuilder(HttpClient.newBuilder().version(HttpClient.Version.HTTP_2)
                                 .followRedirects(HttpClient.Redirect.NEVER))
                         .streamingBackpressure(true),
-                server, oauth, onFailure);
+                server, oauth, oauthTransport, onFailure);
         StreamableHttpMcpTransport transport = null;
         try {
             http.prepare(headers, TIMEOUT);

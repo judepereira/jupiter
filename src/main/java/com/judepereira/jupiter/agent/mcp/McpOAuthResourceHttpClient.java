@@ -38,16 +38,17 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
             """;
 
     private final McpServerView server;
-    private final McpOAuthHttpsTransport transport = new McpOAuthHttpsTransport();
+    private final McpOAuthHttpsTransport transport;
     private final McpOAuthService oauth;
     private final Consumer<OAuthFailure> onFailure;
     private final AtomicReference<OAuthFailure> failure = new AtomicReference<>();
 
     McpOAuthResourceHttpClient(JdkHttpClientBuilder builder, McpServerView server, McpOAuthService oauth,
-            Consumer<OAuthFailure> onFailure) {
+            McpOAuthHttpsTransport transport, Consumer<OAuthFailure> onFailure) {
         super(builder);
         this.server = server;
         this.oauth = oauth;
+        this.transport = transport;
         this.onFailure = onFailure;
     }
 
@@ -84,7 +85,11 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
         return subscriber -> subscriber.onSubscribe(new Flow.Subscription() {
             private final AtomicLong demand = new AtomicLong();
             private final AtomicBoolean started = new AtomicBoolean();
+            private final AtomicBoolean finished = new AtomicBoolean();
             private volatile boolean cancelled;
+            private final Object lifecycleLock = new Object();
+            private final Object callbackLock = new Object();
+            private volatile Thread worker;
             private volatile McpOAuthHttpsTransport.StreamResponse response;
 
             @Override
@@ -93,19 +98,50 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
                     return;
                 }
                 if (n <= 0) {
-                    cancel();
-                    subscriber.onError(new IllegalArgumentException("Flow demand must be positive"));
+                    synchronized (callbackLock) {
+                        if (!cancelled) {
+                            cancelled = true;
+                            subscriber.onError(new IllegalArgumentException("Flow demand must be positive"));
+                        }
+                    }
+                    interruptWorker();
+                    closeResponse();
                     return;
                 }
                 demand.getAndUpdate(value -> value > Long.MAX_VALUE - n ? Long.MAX_VALUE : value + n);
                 if (started.compareAndSet(false, true)) {
-                    Thread.startVirtualThread(this::run);
+                    synchronized (lifecycleLock) {
+                        Thread thread = Thread.ofVirtual().unstarted(this::run);
+                        worker = thread;
+                        if (cancelled) {
+                            thread.interrupt();
+                        }
+                        thread.start();
+                    }
                 }
             }
 
             @Override
             public void cancel() {
-                cancelled = true;
+                synchronized (callbackLock) {
+                    cancelled = true;
+                }
+                synchronized (lifecycleLock) {
+                    interruptWorker();
+                }
+                closeResponse();
+            }
+
+            private void interruptWorker() {
+                if (!finished.get()) {
+                    var currentWorker = worker;
+                    if (currentWorker != null) {
+                        currentWorker.interrupt();
+                    }
+                }
+            }
+
+            private void closeResponse() {
                 var current = response;
                 if (current != null) {
                     try {
@@ -115,18 +151,37 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
                 }
             }
 
+            private void complete() {
+                synchronized (callbackLock) {
+                    if (!cancelled) {
+                        finished.set(true);
+                        subscriber.onComplete();
+                    }
+                }
+            }
+
+            private void finish() {
+                finished.set(true);
+                closeResponse();
+            }
+
             private void emit(HttpStreamingEvent event) throws InterruptedException {
                 while (!cancelled && demand.get() == 0) {
                     Thread.sleep(2);
                 }
-                if (!cancelled) {
-                    demand.getAndUpdate(value -> value == Long.MAX_VALUE ? value : value - 1);
-                    subscriber.onNext(event);
+                synchronized (callbackLock) {
+                    if (!cancelled) {
+                        demand.getAndUpdate(value -> value == Long.MAX_VALUE ? value : value - 1);
+                        subscriber.onNext(event);
+                    }
                 }
             }
 
             private void run() {
                 try {
+                    if (cancelled) {
+                        return;
+                    }
                     URI endpoint = URI.create(server.url());
                     String body = request.body();
                     byte[] bytes = body == null ? null : body.getBytes(StandardCharsets.UTF_8);
@@ -138,6 +193,7 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
                     response = transport.open(endpoint, "application/json,text/event-stream", "application/json", bytes,
                             headers);
                     if (cancelled) {
+                        closeResponse();
                         return;
                     }
                     if (response.status() < 200 || response.status() >= 300) {
@@ -145,7 +201,7 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
                                 response.headers());
                         observeResponse(error, sentToken);
                         emit(error);
-                        subscriber.onComplete();
+                        complete();
                         return;
                     }
                     var successful = SuccessfulHttpResponse.builder().statusCode(response.status())
@@ -153,6 +209,8 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
                     emit(new HttpResponseReceived(successful));
                     InputStream input = response.bodyStream();
                     var incremental = parser.incremental();
+                    // Read one bounded chunk at a time; emit waits for demand before reading
+                    // further.
                     byte[] buffer = new byte[8192];
                     int count;
                     while (!cancelled && (count = input.read(buffer)) != -1) {
@@ -164,14 +222,17 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
                         for (ServerSentEvent event : incremental.flush()) {
                             emit(event);
                         }
-                        subscriber.onComplete();
+                        complete();
                     }
                 } catch (Throwable e) {
-                    if (!cancelled) {
-                        subscriber.onError(e);
+                    synchronized (callbackLock) {
+                        if (!cancelled) {
+                            finished.set(true);
+                            subscriber.onError(e);
+                        }
                     }
                 } finally {
-                    cancel();
+                    finish();
                 }
             }
         });
