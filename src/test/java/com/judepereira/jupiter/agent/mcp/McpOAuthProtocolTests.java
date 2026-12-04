@@ -24,9 +24,9 @@ import org.springframework.test.web.client.response.MockRestResponseCreators;
 import org.springframework.web.client.RestClient;
 
 class McpOAuthProtocolTests {
-    private static final URI RESOURCE = URI.create("https://mcp.example.test/api");
-    private static final String RESOURCE_META = "{\"resource\":\"https://mcp.example.test/api\",\"authorization_servers\":[\"https://auth.example.test/tenant\"],\"scopes_supported\":[\"read\",\"write\"]}";
-    private static final String SERVER_META = "{\"issuer\":\"https://auth.example.test/tenant\",\"authorization_endpoint\":\"https://auth.example.test/authorize?tenant=blue%20team\",\"token_endpoint\":\"https://auth.example.test/token\",\"code_challenge_methods_supported\":[\"S256\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\"]}";
+    private static final URI RESOURCE = URI.create("https://8.8.8.8/api");
+    private static final String RESOURCE_META = "{\"resource\":\"https://8.8.8.8/api\",\"authorization_servers\":[\"https://8.8.8.8/tenant\"],\"scopes_supported\":[\"read\",\"write\"]}";
+    private static final String SERVER_META = "{\"issuer\":\"https://8.8.8.8/tenant\",\"authorization_endpoint\":\"https://8.8.8.8/authorize?tenant=blue%20team\",\"token_endpoint\":\"https://8.8.8.8/token\",\"code_challenge_methods_supported\":[\"S256\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\"]}";
 
     @Test
     void extracts_bearer_challenge_without_matching_quoted_parameters() {
@@ -78,6 +78,36 @@ class McpOAuthProtocolTests {
     }
 
     @Test
+    void uses_scope_from_initial_bearer_challenge_during_discovery() {
+        Queue<McpOAuthHttp.Response> responses = new ArrayDeque<>();
+        responses.add(json(200, RESOURCE_META));
+        responses.add(json(200, SERVER_META));
+        McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> responses.remove(),
+                RestClient.builder());
+        String challenge = McpOAuthResourceHttpClient
+                .bearerChallenge(Map.of("WWW-Authenticate", List.of("Bearer realm=\"mcp\", scope=\"read write\"")));
+
+        var discovery = protocol.discover(RESOURCE, challenge);
+
+        assertEquals("read write", discovery.scope());
+        assertTrue(responses.isEmpty());
+    }
+
+    @Test
+    void rejects_dynamic_registration_when_issuer_has_no_registration_endpoint() {
+        var protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> {
+            throw new AssertionError("Registration must not make an HTTP request");
+        }, RestClient.builder());
+        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://8.8.8.8/tenant"),
+                URI.create("https://8.8.8.8/authorize"), URI.create("https://8.8.8.8/token"), null, null, null, true);
+
+        var failure = assertThrows(McpOAuthProtocol.Failure.class,
+                () -> protocol.register(discovery, URI.create("http://localhost:9000/callback")));
+
+        assertTrue(failure.getMessage().contains("public dynamic client registration"));
+    }
+
+    @Test
     void accepts_protected_resource_metadata_without_optional_bearer_methods() {
         Queue<McpOAuthHttp.Response> responses = new ArrayDeque<>();
         responses.add(json(200, RESOURCE_META));
@@ -87,7 +117,7 @@ class McpOAuthProtocolTests {
 
         var discovery = protocol.discover(RESOURCE, null);
 
-        assertEquals(URI.create("https://auth.example.test/tenant"), discovery.issuer());
+        assertEquals(URI.create("https://8.8.8.8/tenant"), discovery.issuer());
     }
 
     @Test
@@ -104,8 +134,7 @@ class McpOAuthProtocolTests {
     void rejects_cross_origin_metadata_endpoint_without_requesting_it() {
         Queue<McpOAuthHttp.Response> responses = new ArrayDeque<>();
         responses.add(json(200, RESOURCE_META));
-        responses.add(json(200,
-                SERVER_META.replace("https://auth.example.test/authorize", "https://evil.example/authorize")));
+        responses.add(json(200, SERVER_META.replace("https://8.8.8.8/authorize", "https://1.1.1.1/authorize")));
         McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> responses.remove(),
                 RestClient.builder());
 
@@ -115,12 +144,11 @@ class McpOAuthProtocolTests {
     @Test
     void rejects_duplicate_json_keys_and_non_https_resource() {
         McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200,
-                "{\"resource\":\"https://mcp.example.test/api\",\"resource\":\"https://mcp.example.test/api\",\"authorization_servers\":[\"https://auth.example.test\"]}"),
+                "{\"resource\":\"https://8.8.8.8/api\",\"resource\":\"https://8.8.8.8/api\",\"authorization_servers\":[\"https://1.1.1.1\"]}"),
                 RestClient.builder());
 
         assertThrows(McpOAuthProtocol.Failure.class, () -> protocol.discover(RESOURCE, null));
-        assertThrows(McpOAuthProtocol.Failure.class,
-                () -> protocol.discover(URI.create("http://mcp.example.test/api"), null));
+        assertThrows(McpOAuthProtocol.Failure.class, () -> protocol.discover(URI.create("http://8.8.8.8/api"), null));
     }
 
     @Test
@@ -136,16 +164,15 @@ class McpOAuthProtocolTests {
             assertTrue(form.contains("redirect_uri=http%3A%2F%2Flocalhost%3A9000%2Fcallback"));
             assertTrue(form.contains("code_verifier=" + "v".repeat(43)));
             assertTrue(form.contains("client_id=client"));
-            assertTrue(form.contains("resource=https%3A%2F%2Fmcp.example.test%2Fapi"));
+            assertTrue(form.contains("resource=https%3A%2F%2F8.8.8.8%2Fapi"));
             assertFalse(form.contains("client_secret"));
         }).andRespond(MockRestResponseCreators.withSuccess(
                 "{\"access_token\":\"access123\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh123\",\"expires_in\":3600}",
                 MediaType.parseMediaType("application/json;charset=UTF-8")));
         McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"),
                 builder);
-        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://auth.example.test/tenant"),
-                URI.create("https://auth.example.test/authorize"), URI.create("https://auth.example.test/token"), null,
-                null, null, true);
+        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://1.1.1.1/tenant"),
+                URI.create("https://1.1.1.1/authorize"), URI.create("https://1.1.1.1/token"), null, null, null, true);
 
         var credentials = protocol.exchange(discovery, "client", URI.create("http://localhost:9000/callback"),
                 "auth-code", "v".repeat(43));
@@ -164,9 +191,8 @@ class McpOAuthProtocolTests {
         }).andRespond(MockRestResponseCreators.withSuccess("{\"access_token\":\"access123\",\"token_type\":\"DPoP\"}",
                 MediaType.parseMediaType("application/json;charset=UTF-8")));
         var protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"), builder);
-        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://auth.example.test/tenant"),
-                URI.create("https://auth.example.test/authorize"), URI.create("https://auth.example.test/token"), null,
-                null, null, true);
+        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://1.1.1.1/tenant"),
+                URI.create("https://1.1.1.1/authorize"), URI.create("https://1.1.1.1/token"), null, null, null, true);
 
         var failure = assertThrows(McpOAuthProtocol.Failure.class, () -> protocol.exchange(discovery, "client",
                 URI.create("http://localhost:9000/callback"), "auth-code", "v".repeat(43)));
@@ -184,14 +210,14 @@ class McpOAuthProtocolTests {
             assertTrue(form.contains("grant_type=refresh_token"));
             assertTrue(form.contains("refresh_token=refresh123"));
             assertTrue(form.contains("client_id=client"));
-            assertTrue(form.contains("resource=https%3A%2F%2Fmcp.example.test%2Fapi"));
+            assertTrue(form.contains("resource=https%3A%2F%2F8.8.8.8%2Fapi"));
             assertFalse(form.contains("client_secret"));
         }).andRespond(MockRestResponseCreators.withSuccess(
                 "{\"access_token\":\"next123\",\"token_type\":\"Bearer\",\"expires_in\":30}",
                 MediaType.parseMediaType("application/json;charset=UTF-8")));
         var protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"), builder);
-        var credentials = new McpOAuthCredentials(RESOURCE.toString(), "https://auth.example.test/tenant",
-                "https://auth.example.test/token", null, "client", "old123", "refresh123", null);
+        var credentials = new McpOAuthCredentials(RESOURCE.toString(), "https://1.1.1.1/tenant",
+                "https://1.1.1.1/token", null, "client", "old123", "refresh123", null);
         assertEquals("next123", protocol.refresh(credentials).accessToken());
         server.verify();
 

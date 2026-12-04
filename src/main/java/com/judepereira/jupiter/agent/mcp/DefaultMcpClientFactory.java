@@ -10,6 +10,7 @@ import dev.langchain4j.mcp.client.transport.http.StreamableHttpMcpTransport;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
@@ -40,18 +41,31 @@ final class DefaultMcpClientFactory implements McpClientFactory {
                         .httpClientBuilder(HttpClient.newBuilder().version(HttpClient.Version.HTTP_2)
                                 .followRedirects(HttpClient.Redirect.NEVER))
                         .streamingBackpressure(true),
-                server, oauth, oauthTransport, onFailure);
+                server, oauth, onFailure);
         StreamableHttpMcpTransport transport = null;
         try {
             http.prepare(headers, TIMEOUT);
-            // The builder overload makes the transport own and close the HTTP client.
-            transport = StreamableHttpMcpTransport.builder().url(server.url()).customHeaders(headers).timeout(TIMEOUT)
-                    .httpClientBuilder(new JdkHttpClientBuilder() {
-                        @Override
-                        public JdkHttpClient build() {
-                            return http;
-                        }
-                    }).build();
+            Map<String, String> oauthHeaders = Map.copyOf(headers);
+            transport = StreamableHttpMcpTransport.builder().url(server.url()).customHeaders(() -> {
+                try {
+                    String token = oauth.accessToken(server);
+                    Map<String, String> resolved = new HashMap<>(oauthHeaders);
+                    if (token != null && !token.isBlank()) {
+                        resolved.put("Authorization", "Bearer " + token);
+                    }
+                    return resolved;
+                } catch (McpOAuthService.AuthorizationRequired ignored) {
+                    return oauthHeaders;
+                } catch (McpOAuthService.OperationFailed e) {
+                    onFailure.accept(new OAuthFailure(false, e.getMessage()));
+                    throw e;
+                }
+            }).timeout(TIMEOUT).httpClientBuilder(new JdkHttpClientBuilder() {
+                @Override
+                public JdkHttpClient build() {
+                    return http;
+                }
+            }).build();
             return clientBuilder(server.name(), listener).transport(transport).build();
         } catch (RuntimeException e) {
             try {

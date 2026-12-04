@@ -80,10 +80,16 @@ final class McpOAuthProtocol {
         this.libraryMetadataJson = this.json.copy();
         this.libraryMetadataJson.addMixIn(ProtectedResourceMetadata.class, ProtectedResourceMetadataJson.class);
         this.http = http;
-        this.registrationService = new DynamicClientRegistrationService();
         RestClient restClient = restClientBuilder.clone().configureMessageConverters(
                 converters -> converters.addCustomConverter(new OAuth2AccessTokenResponseHttpMessageConverter()))
                 .defaultStatusHandler(new OAuth2ErrorResponseErrorHandler()).build();
+        this.registrationService = new DynamicClientRegistrationService(restClient, endpoint -> {
+            try {
+                McpOAuthHttpsTransport.validateEndpoint(endpoint);
+            } catch (IOException e) {
+                throw new IllegalArgumentException(e.getMessage(), e);
+            }
+        });
         RestClientAuthorizationCodeTokenResponseClient codeClient = new RestClientAuthorizationCodeTokenResponseClient();
         codeClient.setRestClient(restClient);
         codeClient.addParametersConverter(McpOAuthProtocol::resourceParameter);
@@ -447,6 +453,11 @@ final class McpOAuthProtocol {
     private static URI https(URI uri) {
         if (!safeAuthority(uri) || !"https".equalsIgnoreCase(uri.getScheme())) {
             throw failure("OAuth requires a valid HTTPS URI without user info or a fragment.");
+        }
+        try {
+            McpOAuthHttpsTransport.validateEndpoint(uri);
+        } catch (IOException e) {
+            throw failure("OAuth requests to private or special-purpose addresses are not allowed.");
         }
         return uri;
     }

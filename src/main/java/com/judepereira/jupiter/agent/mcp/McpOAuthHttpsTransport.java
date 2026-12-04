@@ -3,11 +3,14 @@ package com.judepereira.jupiter.agent.mcp;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -36,6 +39,7 @@ class McpOAuthHttpsTransport implements McpOAuthHttp {
                 || endpoint.getRawUserInfo() != null || endpoint.getRawFragment() != null) {
             throw new IOException("OAuth requests require a fixed HTTPS URL");
         }
+        validateEndpoint(endpoint);
         validateHeaders(headers);
         var builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(TIMEOUT_MS)).header("Accept", accept)
                 .header("Accept-Encoding", "identity");
@@ -50,6 +54,48 @@ class McpOAuthHttpsTransport implements McpOAuthHttp {
         }
         HttpResponse<InputStream> response = CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
         return new StreamResponse(response.statusCode(), response.headers().map(), response.body());
+    }
+
+    // This blocks ordinary private-address DNS answers, but DNS can change between
+    // this check and HttpClient's connection lookup (DNS rebinding).
+    static void validateEndpoint(URI endpoint) throws IOException {
+        validateEndpoint(endpoint, InetAddress::getAllByName);
+    }
+
+    @FunctionalInterface
+    interface AddressResolver {
+        InetAddress[] resolve(String host) throws IOException;
+    }
+
+    static void validateEndpoint(URI endpoint, AddressResolver resolver) throws IOException {
+        InetAddress[] addresses = resolver.resolve(endpoint.getHost());
+        if (addresses == null || addresses.length == 0
+                || Arrays.stream(addresses).anyMatch(McpOAuthHttpsTransport::isRestrictedAddress)) {
+            throw new IOException("OAuth requests to private or special-purpose addresses are not allowed");
+        }
+    }
+
+    private static boolean isRestrictedAddress(InetAddress address) {
+        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
+                || address.isSiteLocalAddress() || address.isMulticastAddress()) {
+            return true;
+        }
+        byte[] raw = address.getAddress();
+        if (raw.length == 4) {
+            long ipv4 = Integer.toUnsignedLong(ByteBuffer.wrap(raw).getInt());
+            return inIpv4Range(ipv4, 0x00000000L, 8) || inIpv4Range(ipv4, 0x64400000L, 10)
+                    || inIpv4Range(ipv4, 0xC0000000L, 24) || inIpv4Range(ipv4, 0xC0000200L, 24)
+                    || inIpv4Range(ipv4, 0xC0586300L, 24) || inIpv4Range(ipv4, 0xC0A80000L, 16)
+                    || inIpv4Range(ipv4, 0xC6120000L, 15) || inIpv4Range(ipv4, 0xC6336400L, 24)
+                    || inIpv4Range(ipv4, 0xCB007100L, 24) || inIpv4Range(ipv4, 0xE0000000L, 4)
+                    || inIpv4Range(ipv4, 0xF0000000L, 4);
+        }
+        return raw.length == 16 && (raw[0] & 0xFE) == 0xFC;
+    }
+
+    private static boolean inIpv4Range(long address, long network, int prefixLength) {
+        long mask = 0xFFFFFFFFL << (32 - prefixLength) & 0xFFFFFFFFL;
+        return (address & mask) == (network & mask);
     }
 
     static void validateHeaders(Map<String, List<String>> headers) throws IOException {
