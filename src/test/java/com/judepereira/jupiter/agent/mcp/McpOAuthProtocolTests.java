@@ -108,6 +108,52 @@ class McpOAuthProtocolTests {
     }
 
     @Test
+    void registers_public_client_at_advertised_endpoint_and_validates_response() throws Exception {
+        URI endpoint = URI.create("https://8.8.8.8/register");
+        URI callback = URI.create("http://localhost:9000/callback");
+        McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> {
+            assertEquals(endpoint, uri);
+            assertEquals("application/json", type);
+            var request = new ObjectMapper().readTree(body);
+            assertEquals(callback.toString(), request.get("redirect_uris").get(0).asText());
+            assertEquals("none", request.get("token_endpoint_auth_method").asText());
+            assertEquals("authorization_code", request.get("grant_types").get(0).asText());
+            assertEquals("refresh_token", request.get("grant_types").get(1).asText());
+            assertEquals("code", request.get("response_types").get(0).asText());
+            return json(201,
+                    "{\"client_id\":\"registered-client\",\"token_endpoint_auth_method\":\"none\",\"redirect_uris\":[\"http://localhost:9000/callback\"]}");
+        }, RestClient.builder());
+        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://8.8.8.8/tenant"),
+                URI.create("https://8.8.8.8/authorize"), URI.create("https://8.8.8.8/token"), endpoint, null, null,
+                true);
+
+        assertEquals("registered-client", protocol.register(discovery, callback).clientId());
+    }
+
+    @Test
+    void rejects_invalid_public_client_registration_responses() {
+        URI endpoint = URI.create("https://8.8.8.8/register");
+        var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://8.8.8.8/tenant"),
+                URI.create("https://8.8.8.8/authorize"), URI.create("https://8.8.8.8/token"), endpoint, null, null);
+        String[] invalidResponses = {
+                "{\"client_id\":\" \",\"token_endpoint_auth_method\":\"none\",\"redirect_uris\":[\"http://localhost:9000/callback\"]}",
+                "{\"client_id\":\"id\",\"client_secret\":\"secret\",\"token_endpoint_auth_method\":\"none\",\"redirect_uris\":[\"http://localhost:9000/callback\"]}",
+                "{\"client_id\":\"id\",\"token_endpoint_auth_method\":\"client_secret_basic\",\"redirect_uris\":[\"http://localhost:9000/callback\"]}",
+                "{\"client_id\":\"id\",\"token_endpoint_auth_method\":\"none\",\"redirect_uris\":[\"http://localhost:9000/other\"]}",
+                "{\"client_id\":\"id\",\"token_endpoint_auth_method\":\"none\"}"};
+        for (String response : invalidResponses) {
+            var protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(201, response),
+                    RestClient.builder());
+            assertThrows(McpOAuthProtocol.Failure.class,
+                    () -> protocol.register(discovery, URI.create("http://localhost:9000/callback")));
+        }
+        var rejected = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(400, "{}"),
+                RestClient.builder());
+        assertThrows(McpOAuthProtocol.Failure.class,
+                () -> rejected.register(discovery, URI.create("http://localhost:9000/callback")));
+    }
+
+    @Test
     void accepts_protected_resource_metadata_without_optional_bearer_methods() {
         Queue<McpOAuthHttp.Response> responses = new ArrayDeque<>();
         responses.add(json(200, RESOURCE_META));
@@ -169,8 +215,7 @@ class McpOAuthProtocolTests {
         }).andRespond(MockRestResponseCreators.withSuccess(
                 "{\"access_token\":\"access123\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh123\",\"expires_in\":3600}",
                 MediaType.parseMediaType("application/json;charset=UTF-8")));
-        McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"),
-                builder);
+        McpOAuthProtocol protocol = new McpOAuthProtocol(new ObjectMapper(), testHttp(builder), builder);
         var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://1.1.1.1/tenant"),
                 URI.create("https://1.1.1.1/authorize"), URI.create("https://1.1.1.1/token"), null, null, null, true);
 
@@ -190,7 +235,7 @@ class McpOAuthProtocolTests {
         server.expect(request -> {
         }).andRespond(MockRestResponseCreators.withSuccess("{\"access_token\":\"access123\",\"token_type\":\"DPoP\"}",
                 MediaType.parseMediaType("application/json;charset=UTF-8")));
-        var protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"), builder);
+        var protocol = new McpOAuthProtocol(new ObjectMapper(), testHttp(builder), builder);
         var discovery = new McpOAuthProtocol.Discovery(RESOURCE, URI.create("https://1.1.1.1/tenant"),
                 URI.create("https://1.1.1.1/authorize"), URI.create("https://1.1.1.1/token"), null, null, null, true);
 
@@ -215,7 +260,7 @@ class McpOAuthProtocolTests {
         }).andRespond(MockRestResponseCreators.withSuccess(
                 "{\"access_token\":\"next123\",\"token_type\":\"Bearer\",\"expires_in\":30}",
                 MediaType.parseMediaType("application/json;charset=UTF-8")));
-        var protocol = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"), builder);
+        var protocol = new McpOAuthProtocol(new ObjectMapper(), testHttp(builder), builder);
         var credentials = new McpOAuthCredentials(RESOURCE.toString(), "https://1.1.1.1/tenant",
                 "https://1.1.1.1/token", null, "client", "old123", "refresh123", null);
         assertEquals("next123", protocol.refresh(credentials).accessToken());
@@ -227,12 +272,26 @@ class McpOAuthProtocolTests {
             errorServer.expect(request -> {
             }).andRespond(MockRestResponseCreators.withStatus(HttpStatus.BAD_REQUEST)
                     .body("{\"error\":\"" + error + "\",\"description\":\"private response detail\"}"));
-            var failing = new McpOAuthProtocol(new ObjectMapper(), (uri, type, body) -> json(200, "{}"), errorBuilder);
+            var failing = new McpOAuthProtocol(new ObjectMapper(), testHttp(errorBuilder), errorBuilder);
             var failure = assertThrows(McpOAuthProtocol.Failure.class, () -> failing.refresh(credentials));
             assertEquals(error.equals("invalid_grant"), failure.reauthorizationRequired());
             assertFalse(failure.getMessage().contains("private response detail"));
             errorServer.verify();
         }
+    }
+
+    private static McpOAuthHttp testHttp(RestClient.Builder builder) {
+        return new McpOAuthHttp() {
+            @Override
+            public Response send(URI uri, String contentType, byte[] body) {
+                return json(200, "{}");
+            }
+
+            @Override
+            public RestClient.Builder oauthRestClientBuilder(RestClient.Builder ignored) {
+                return builder;
+            }
+        };
     }
 
     private static McpOAuthHttp.Response json(int status, String value) {

@@ -212,7 +212,8 @@ public class OpenAiAgentModelClient implements AgentModelClient {
     }
 
     protected ChatModel buildChatModel(String modelName, ResolvedAuth auth) {
-        var builder = OpenAiResponsesChatModel.builder().apiKey(auth.credential()).modelName(modelName);
+        var builder = OpenAiResponsesChatModel.builder().apiKey(auth.credential()).modelName(modelName)
+                .httpClientBuilder(JdkHttpClient.builder());
         if (auth.baseUrl() != null) {
             builder.baseUrl(auth.baseUrl());
         }
@@ -237,7 +238,8 @@ public class OpenAiAgentModelClient implements AgentModelClient {
     }
 
     protected StreamingChatModel buildStreamingChatModel(String modelName, ResolvedAuth auth) {
-        var builder = OpenAiResponsesStreamingChatModel.builder().apiKey(auth.credential()).modelName(modelName);
+        var builder = OpenAiResponsesStreamingChatModel.builder().apiKey(auth.credential()).modelName(modelName)
+                .httpClientBuilder(JdkHttpClient.builder());
         if (auth.baseUrl() != null) {
             builder.baseUrl(auth.baseUrl());
         }

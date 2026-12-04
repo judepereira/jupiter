@@ -1,14 +1,13 @@
 package com.judepereira.jupiter.agent.mcp;
 
 import com.judepereira.jupiter.persistence.Persistence.McpServerView;
-import dev.langchain4j.http.client.jdk.JdkHttpClient;
+import dev.langchain4j.http.client.apache.ApacheHttpClient;
 import dev.langchain4j.http.client.jdk.JdkHttpClientBuilder;
 import dev.langchain4j.mcp.client.DefaultMcpClient;
 import dev.langchain4j.mcp.client.McpClient;
 import dev.langchain4j.mcp.client.McpClientListener;
 import dev.langchain4j.mcp.client.transport.http.StreamableHttpMcpTransport;
 import java.io.IOException;
-import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
@@ -25,9 +24,9 @@ final class DefaultMcpClientFactory implements McpClientFactory {
 
     @Override
     public McpClient create(String clientKey, String url, Map<String, String> headers, McpClientListener listener) {
-        return clientBuilder(clientKey, listener)
-                .transport(
-                        StreamableHttpMcpTransport.builder().url(url).customHeaders(headers).timeout(TIMEOUT).build())
+        return clientBuilder(clientKey, listener).transport(StreamableHttpMcpTransport.builder().url(url)
+                .customHeaders(headers).timeout(TIMEOUT)
+                .httpClientBuilder(new JdkHttpClientBuilder().connectTimeout(TIMEOUT).readTimeout(TIMEOUT)).build())
                 .build();
     }
 
@@ -35,12 +34,8 @@ final class DefaultMcpClientFactory implements McpClientFactory {
     public McpClient createOAuth(McpServerView server, Map<String, String> headers, McpClientListener listener,
             Consumer<OAuthFailure> onFailure) {
         McpOAuthResourceHttpClient.validateResource(server.url(), headers);
-        McpOAuthResourceHttpClient http = new McpOAuthResourceHttpClient(
-                JdkHttpClient.builder().connectTimeout(TIMEOUT)
-                        .httpClientBuilder(HttpClient.newBuilder().version(HttpClient.Version.HTTP_2)
-                                .followRedirects(HttpClient.Redirect.NEVER))
-                        .streamingBackpressure(true),
-                server, oauth, onFailure);
+        ApacheHttpClient http = McpOAuthApacheTransport.builder().connectTimeout(TIMEOUT).readTimeout(TIMEOUT).build();
+        McpOAuthApacheHttpClient observedHttp = new McpOAuthApacheHttpClient(http, server, oauth, onFailure);
         StreamableHttpMcpTransport transport = null;
         try {
             Map<String, String> oauthHeaders = Map.copyOf(headers);
@@ -58,22 +53,15 @@ final class DefaultMcpClientFactory implements McpClientFactory {
                     onFailure.accept(new OAuthFailure(false, e.getMessage()));
                     throw e;
                 }
-            }).timeout(TIMEOUT).httpClientBuilder(new JdkHttpClientBuilder() {
-                @Override
-                public JdkHttpClient build() {
-                    return http;
-                }
-            }).build();
+            }).timeout(TIMEOUT).httpClientBuilder(McpOAuthApacheTransport.builderFactory(observedHttp)).build();
             return clientBuilder(server.name(), listener).transport(transport).build();
         } catch (RuntimeException e) {
-            try {
-                if (transport == null) {
-                    http.close();
-                } else {
+            if (transport != null) {
+                try {
                     transport.close();
+                } catch (IOException closeFailure) {
+                    e.addSuppressed(closeFailure);
                 }
-            } catch (IOException closeFailure) {
-                e.addSuppressed(closeFailure);
             }
             throw e;
         }

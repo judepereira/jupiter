@@ -2,40 +2,15 @@ package com.judepereira.jupiter.agent.mcp;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.judepereira.jupiter.persistence.Persistence.McpOAuthConfiguration;
-import com.judepereira.jupiter.persistence.Persistence.McpServerView;
-import dev.langchain4j.http.client.jdk.JdkHttpClient;
-import dev.langchain4j.http.client.sse.HttpErrorResponseReceived;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.hc.client5.http.DnsResolver;
 import org.junit.jupiter.api.Test;
 
 class McpOAuthResourceHttpClientTests {
-    @Test
-    void unauthenticated_401_reports_authorization_required_once() throws Exception {
-        var server = new McpServerView(1, "server", "https://8.8.8.8/api", true, List.of(), List.of(), Set.of(),
-                new McpOAuthConfiguration("v1", null));
-        var failures = new AtomicInteger();
-        var client = new McpOAuthResourceHttpClient(JdkHttpClient.builder(), server, new McpOAuthService(null, null),
-                failure -> {
-                    assertTrue(failure.authorizationRequired());
-                    failures.incrementAndGet();
-                });
-        var response = new HttpErrorResponseReceived(401,
-                Map.of("WWW-Authenticate", List.of("Bearer realm=\"mcp\", scope=\"read\"")));
-
-        client.observeResponse(response, null);
-        client.observeResponse(response, null);
-
-        assertEquals(1, failures.get());
-        client.close();
-    }
-
     @Test
     void extracts_bearer_challenge_after_other_challenges() {
         assertEquals("Bearer realm=\"mcp\", error=\"invalid_token\"",
@@ -67,6 +42,52 @@ class McpOAuthResourceHttpClientTests {
                 () -> McpOAuthHttpsTransport.validateEndpoint(endpoint, host -> new InetAddress[]{ipv6UniqueLocal}));
         assertThrows(IOException.class,
                 () -> McpOAuthHttpsTransport.validateEndpoint(endpoint, host -> new InetAddress[0]));
+    }
+
+    @Test
+    void validates_addresses_returned_to_connection_managers_at_resolution_time() throws Exception {
+        InetAddress publicAddress = InetAddress.getByAddress(new byte[]{8, 8, 8, 8});
+        InetAddress loopbackAddress = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        DnsResolver publicResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) {
+                assertEquals("mcp.example.test", host);
+                return new InetAddress[]{publicAddress};
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) {
+                return host;
+            }
+        };
+        assertArrayEquals(new InetAddress[]{publicAddress},
+                McpOAuthApacheTransport.validateResolvedAddresses("mcp.example.test", publicResolver));
+        DnsResolver privateResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) {
+                return new InetAddress[]{loopbackAddress};
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) {
+                return host;
+            }
+        };
+        assertThrows(IOException.class,
+                () -> McpOAuthApacheTransport.validateResolvedAddresses("mcp.example.test", privateResolver));
+    }
+
+    @Test
+    void rejects_transport_control_cookie_proxy_and_malformed_custom_headers() {
+        for (String name : List.of("Host", "Content-Length", "Connection", "Cookie", "Proxy-Authorization",
+                "Proxy-Anything", "Sec-Fetch-Site", "bad name")) {
+            assertThrows(IllegalArgumentException.class, () -> McpOAuthResourceHttpClient
+                    .validateResource("https://mcp.example.test/api", Map.of(name, "value")), name);
+        }
+        assertThrows(IllegalArgumentException.class, () -> McpOAuthResourceHttpClient
+                .validateResource("https://mcp.example.test/api", Map.of("X-Test", "bad\\r\\nInjected: yes")));
+        assertDoesNotThrow(() -> McpOAuthResourceHttpClient.validateResource("https://8.8.8.8/api",
+                Map.of("X-API-Key", "allowed-value")));
     }
 
     @Test

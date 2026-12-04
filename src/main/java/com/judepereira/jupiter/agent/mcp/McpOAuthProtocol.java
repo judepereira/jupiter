@@ -26,8 +26,6 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.springaicommunity.mcp.security.client.sync.oauth2.metadata.ProtectedResourceMetadata;
 import org.springaicommunity.mcp.security.client.sync.oauth2.metadata.WwwAuthenticateParameters;
-import org.springaicommunity.mcp.security.client.sync.oauth2.registration.DynamicClientRegistrationRequest;
-import org.springaicommunity.mcp.security.client.sync.oauth2.registration.DynamicClientRegistrationService;
 import org.springframework.security.oauth2.client.endpoint.AbstractOAuth2AuthorizationGrantRequest;
 import org.springframework.security.oauth2.client.endpoint.OAuth2AccessTokenResponseClient;
 import org.springframework.security.oauth2.client.endpoint.OAuth2AuthorizationCodeGrantRequest;
@@ -35,6 +33,7 @@ import org.springframework.security.oauth2.client.endpoint.OAuth2RefreshTokenGra
 import org.springframework.security.oauth2.client.endpoint.RestClientAuthorizationCodeTokenResponseClient;
 import org.springframework.security.oauth2.client.endpoint.RestClientRefreshTokenTokenResponseClient;
 import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorHandler;
+import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
@@ -43,7 +42,6 @@ import org.springframework.security.oauth2.core.OAuth2RefreshToken;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationExchange;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationResponse;
-import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationResponseType;
 import org.springframework.security.oauth2.core.endpoint.PkceParameterNames;
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter;
 import org.springframework.stereotype.Component;
@@ -67,7 +65,6 @@ final class McpOAuthProtocol {
     private final McpOAuthHttp http;
     private final OAuth2AccessTokenResponseClient<OAuth2AuthorizationCodeGrantRequest> authorizationCodeClient;
     private final OAuth2AccessTokenResponseClient<OAuth2RefreshTokenGrantRequest> refreshTokenClient;
-    private final DynamicClientRegistrationService registrationService;
 
     McpOAuthProtocol(ObjectMapper mapper, McpOAuthHttp http, RestClient.Builder restClientBuilder) {
         this.json = mapper.copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
@@ -80,16 +77,9 @@ final class McpOAuthProtocol {
         this.libraryMetadataJson = this.json.copy();
         this.libraryMetadataJson.addMixIn(ProtectedResourceMetadata.class, ProtectedResourceMetadataJson.class);
         this.http = http;
-        RestClient restClient = restClientBuilder.clone().configureMessageConverters(
+        RestClient restClient = http.oauthRestClientBuilder(restClientBuilder.clone()).configureMessageConverters(
                 converters -> converters.addCustomConverter(new OAuth2AccessTokenResponseHttpMessageConverter()))
                 .defaultStatusHandler(new OAuth2ErrorResponseErrorHandler()).build();
-        this.registrationService = new DynamicClientRegistrationService(restClient, endpoint -> {
-            try {
-                McpOAuthHttpsTransport.validateEndpoint(endpoint);
-            } catch (IOException e) {
-                throw new IllegalArgumentException(e.getMessage(), e);
-            }
-        });
         RestClientAuthorizationCodeTokenResponseClient codeClient = new RestClientAuthorizationCodeTokenResponseClient();
         codeClient.setRestClient(restClient);
         codeClient.addParametersConverter(McpOAuthProtocol::resourceParameter);
@@ -113,6 +103,13 @@ final class McpOAuthProtocol {
     }
 
     record RegisteredClient(String clientId) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record ClientRegistrationResponse(@JsonProperty("client_id") String clientId,
+            @JsonProperty("client_secret") String clientSecret,
+            @JsonProperty("token_endpoint_auth_method") String tokenEndpointAuthMethod,
+            @JsonProperty("redirect_uris") List<String> redirectUris) {
     }
 
     static final class Failure extends RuntimeException {
@@ -194,23 +191,29 @@ final class McpOAuthProtocol {
         }
         String redirect = redirect(redirectUri);
         URI endpoint = sameOrigin(issuer(discovery.issuer()), https(discovery.registrationEndpoint()));
-        List<AuthorizationGrantType> grants = discovery.refreshGrantSupported()
-                ? List.of(AuthorizationGrantType.AUTHORIZATION_CODE, AuthorizationGrantType.REFRESH_TOKEN)
-                : List.of(AuthorizationGrantType.AUTHORIZATION_CODE);
-        var request = DynamicClientRegistrationRequest.builder().redirectUris(List.of(redirect))
-                .tokenEndpointAuthMethod(ClientAuthenticationMethod.NONE).clientName("Jupiter").grantTypes(grants)
-                .responseTypes(List.of(new OAuth2AuthorizationResponseType("code"))).build();
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("redirect_uris", List.of(redirect));
+        request.put("token_endpoint_auth_method", "none");
+        request.put("client_name", "Jupiter");
+        request.put("grant_types",
+                discovery.refreshGrantSupported()
+                        ? List.of("authorization_code", "refresh_token")
+                        : List.of("authorization_code"));
+        request.put("response_types", List.of("code"));
         try {
-            var client = registrationService.register(request, endpoint.toString());
-            if (client.clientSecret() != null
-                    || (client.tokenEndpointAuthMethod() != null && !"none".equals(client.tokenEndpointAuthMethod()))
-                    || (client.redirectUris() != null && !client.redirectUris().equals(List.of(redirect)))) {
+            McpOAuthHttp.Response response = send(endpoint, JSON, json.writeValueAsBytes(request));
+            if (!successful(response)) {
+                throw failure("OAuth issuer rejected public client registration.");
+            }
+            ClientRegistrationResponse client = decode(response, ClientRegistrationResponse.class);
+            if (client.clientSecret() != null || !"none".equals(client.tokenEndpointAuthMethod())
+                    || client.redirectUris() == null || !client.redirectUris().equals(List.of(redirect))) {
                 throw failure("OAuth issuer did not register the requested public client.");
             }
             return new RegisteredClient(required(client.clientId()));
         } catch (Failure e) {
             throw e;
-        } catch (RuntimeException e) {
+        } catch (IOException e) {
             throw failure("OAuth issuer rejected public client registration.");
         }
     }
@@ -271,10 +274,9 @@ final class McpOAuthProtocol {
         return parameters;
     }
 
-    private org.springframework.security.oauth2.client.registration.ClientRegistration registration(
-            McpOAuthCredentials credentials, URI redirectUri) {
-        return org.springframework.security.oauth2.client.registration.ClientRegistration.withRegistrationId("mcp")
-                .clientId(required(credentials.clientId())).clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+    private ClientRegistration registration(McpOAuthCredentials credentials, URI redirectUri) {
+        return ClientRegistration.withRegistrationId("mcp").clientId(required(credentials.clientId()))
+                .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
                 .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE).redirectUri(redirect(redirectUri))
                 .authorizationUri(credentials.issuer()).tokenUri(credentials.tokenEndpoint())
                 .providerConfigurationMetadata(Map.of("resource", https(URI.create(credentials.resource())).toString()))
@@ -542,18 +544,6 @@ final class McpOAuthProtocol {
             @JsonProperty("grant_types_supported") List<String> grants,
             @JsonProperty("token_endpoint_auth_methods_supported") List<String> tokenAuthMethods,
             @JsonProperty("revocation_endpoint_auth_methods_supported") List<String> revocationAuthMethods) {
-    }
-
-    private record ClientRegistration(@JsonProperty("redirect_uris") List<String> redirectUris,
-            @JsonProperty("token_endpoint_auth_method") String authMethod, @JsonProperty("client_name") String name,
-            @JsonProperty("grant_types") List<String> grants, @JsonProperty("response_types") List<String> responses) {
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    private record ClientRegistrationResponse(@JsonProperty("client_id") String clientId,
-            @JsonProperty("client_secret") String clientSecret,
-            @JsonProperty("token_endpoint_auth_method") String authMethod,
-            @JsonProperty("redirect_uris") List<String> redirectUris) {
     }
 
 }
