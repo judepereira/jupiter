@@ -10,10 +10,10 @@ import dev.langchain4j.http.client.sse.HttpStreamingEvent;
 import dev.langchain4j.http.client.sse.ServerSentEventParser;
 import java.io.IOException;
 import java.net.URI;
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 final class McpOAuthResourceHttpClient extends JdkHttpClient {
@@ -24,6 +24,7 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
     private final McpServerView server;
     private final McpOAuthService oauth;
     private final Consumer<OAuthFailure> onFailure;
+    private final AtomicBoolean authorizationRequiredReported = new AtomicBoolean();
 
     McpOAuthResourceHttpClient(JdkHttpClientBuilder builder, McpServerView server, McpOAuthService oauth,
             Consumer<OAuthFailure> onFailure) {
@@ -45,11 +46,6 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
         } catch (IOException e) {
             throw new IllegalArgumentException(e.getMessage(), e);
         }
-    }
-
-    void prepare(Map<String, String> headers, Duration timeout) {
-        // Initialization must reach the resource unauthenticated so its challenge can
-        // drive discovery.
     }
 
     @Override
@@ -88,7 +84,7 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
         });
     }
 
-    private void observeResponse(HttpErrorResponseReceived response, String sentToken) {
+    void observeResponse(HttpErrorResponseReceived response, String sentToken) {
         int status = response.statusCode();
         if (status != 401 && status != 403) {
             return;
@@ -97,15 +93,25 @@ final class McpOAuthResourceHttpClient extends JdkHttpClient {
         if (challenge != null) {
             oauth.observeChallenge(server, challenge);
         }
+        if (status == 401 && sentToken == null) {
+            reportAuthorizationRequired(new OAuthFailure(true, SIGN_IN));
+            return;
+        }
         if (status == 401 && sentToken != null) {
             try {
                 oauth.rejectToken(server, sentToken);
             } catch (McpOAuthService.OperationFailed e) {
-                onFailure.accept(new OAuthFailure(true,
+                reportAuthorizationRequired(new OAuthFailure(true,
                         "MCP OAuth authorization is required. Could not record the rejected token; reconnect in Settings."));
                 return;
             }
-            onFailure.accept(new OAuthFailure(true, SIGN_IN));
+            reportAuthorizationRequired(new OAuthFailure(true, SIGN_IN));
+        }
+    }
+
+    private void reportAuthorizationRequired(OAuthFailure failure) {
+        if (authorizationRequiredReported.compareAndSet(false, true)) {
+            onFailure.accept(failure);
         }
     }
 
