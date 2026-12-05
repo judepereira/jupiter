@@ -25,24 +25,17 @@ you do not supply a client ID or secret. Use **Connect** to authorize in your br
 authorization, and **Disconnect** removes Jupiter's locally stored OAuth credentials; it does not revoke them at the
 provider.
 
-Jupiter currently supports public-client DCR for authorization-code OAuth with PKCE S256. It advertises S256 and uses
-the RFC 9207 `iss` authorization-response parameter when the authorization server advertises support for it. This
-compatibility path depends on DCR, which is deprecated in the MCP specification dated 2026-07-28; servers/providers must
-offer compatible metadata and registration. This does not imply support for every OAuth provider. Basic (header-based)
+Jupiter supports OAuth 2 via Dynamic Client Registration (DCR) with PKCE S256. The provider must offer compatible
+metadata and registration; this does not imply compatibility with every OAuth provider. Basic (header-based)
 authentication remains available for servers that use it.
 
-OAuth needs one stable, browser-reachable HTTPS callback URL for the Jupiter instance. Configure
-`JUPITER_MCP_OAUTH_REDIRECT_URI` to the externally reachable URI ending in `/ui/settings/mcp/oauth/callback` (for
-example, `https://jupiter.example.com/ui/settings/mcp/oauth/callback`). The configured URI must exactly match the public
-origin and route used by the browser and must be reachable by the OAuth provider. A shared callback means this Jupiter
-instance has one OAuth identity per configured MCP server: all projects to which that server is exposed use the same
-credentials. OAuth state, including credentials, is encrypted in Jupiter's state database; retain the matching
-`JUPITER_ENCRYPTION_KEY` to recover it.
-
-OAuth discovery, client registration, authorization, token, and MCP requests require outbound connectivity from Jupiter
-to the public HTTPS endpoints advertised by the MCP server and its authorization server. Jupiter rejects OAuth endpoints
-whose DNS does not resolve to public addresses. Configure and expose the callback separately; it is an inbound
-browser/provider redirect to Jupiter.
+OAuth credentials are shared across projects using the same configured MCP server. OAuth state, including credentials,
+is encrypted in Jupiter's state database; retain the matching `JUPITER_ENCRYPTION_KEY` to recover it. OAuth discovery,
+registration, authorization, token, and MCP requests require outbound connectivity from Jupiter to the HTTPS endpoints
+advertised by the MCP server and its authorization server. Jupiter rejects OAuth endpoints whose DNS does not resolve to
+public addresses. Jupiter uses the effective HTTPS servlet request to register, authorize, and exchange the same
+callback URI, including a non-default port when present. For deployments behind a TLS-terminating reverse proxy, see
+[Remote Deployment](Remote-Deployment) for secure forwarded-header requirements.
 
 ## Environment Placeholders
 

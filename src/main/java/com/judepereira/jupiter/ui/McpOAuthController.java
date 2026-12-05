@@ -3,6 +3,7 @@ package com.judepereira.jupiter.ui;
 import com.judepereira.jupiter.agent.mcp.McpProjectMcpServerRuntimeManager;
 import com.judepereira.jupiter.agent.mcp.oauth.McpOAuthException;
 import com.judepereira.jupiter.agent.mcp.oauth.McpOAuthService;
+import com.judepereira.jupiter.config.PublicRequestScheme;
 import com.judepereira.jupiter.config.RequestOrigin;
 import com.judepereira.jupiter.persistence.AppStateService;
 import com.judepereira.jupiter.persistence.Persistence.McpAuthType;
@@ -12,6 +13,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
@@ -26,6 +28,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Controller
 public class McpOAuthController {
+    private static final String CALLBACK_PATH = "/ui/settings/mcp/oauth/callback";
     private static final String BINDING = McpOAuthController.class.getName() + ".binding";
     private final AppStateService appState;
     private final McpOAuthService oauth;
@@ -45,11 +48,13 @@ public class McpOAuthController {
         protect(request);
         response.setHeader("Cache-Control", "no-store");
         McpServerView server = server(id);
-        if (server.authType() != McpAuthType.OAUTH || !oauth.configured()) {
+        if (server.authType() != McpAuthType.OAUTH) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
         try {
-            response.sendRedirect(oauth.begin(id, createBinding(request.getSession(true)), issuer).toString());
+            URI callback = callbackUri(request);
+            response.sendRedirect(
+                    oauth.begin(id, callback, createBinding(request.getSession(true)), issuer).toString());
             return null;
         } catch (McpOAuthException exception) {
             if (exception.kind() == McpOAuthException.Kind.ISSUER_SELECTION) {
@@ -74,14 +79,16 @@ public class McpOAuthController {
         return "redirect:/?settings=mcp";
     }
 
-    @GetMapping("/ui/settings/mcp/oauth/callback")
+    @GetMapping(CALLBACK_PATH)
     public String callback(@RequestParam(required = false) String state, @RequestParam(required = false) String iss,
             @RequestParam(required = false) String code, @RequestParam(required = false) String error,
             HttpServletRequest request, HttpServletResponse response) {
         response.setHeader("Cache-Control", "no-store");
         response.setHeader("Referrer-Policy", "no-referrer");
         try {
-            long serverId = oauth.complete(existingBinding(request.getSession(false)), state, iss, code, error);
+            URI callback = callbackUri(request);
+            long serverId = oauth.complete(callback, existingBinding(request.getSession(false)), state, iss, code,
+                    error);
             McpServerView server = server(serverId);
             CompletableFuture.runAsync(() -> reload(server));
         } catch (RuntimeException exception) {
@@ -119,11 +126,36 @@ public class McpOAuthController {
         return (String) session.getAttribute(BINDING);
     }
 
+    private URI callbackUri(HttpServletRequest request) {
+        if (!PublicRequestScheme.isHttps(request)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        String host = request.getServerName();
+        int port = request.getServerPort();
+        if (host == null || !host.matches(
+                "(?i)(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)(?:\\.(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?))*|\\[[0-9a-f:]+\\]")
+                || port < 1 || port > 65535) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        String normalizedHost = host.startsWith("[") && host.endsWith("]")
+                ? host.substring(1, host.length() - 1)
+                : host;
+        try {
+            return new URI("https", null, normalizedHost, port == 443 ? -1 : port,
+                    (request.getContextPath() == null ? "" : request.getContextPath()) + CALLBACK_PATH, null, null);
+        } catch (URISyntaxException exception) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+    }
+
     private void protect(HttpServletRequest request) {
         String site = request.getHeader("Sec-Fetch-Site");
         String origin = request.getHeader("Origin");
         boolean strict = origin != null;
-        if ("cross-site".equalsIgnoreCase(site) || origin == null && (origin = request.getHeader("Referer")) == null) {
+        if (origin == null) {
+            origin = request.getHeader("Referer");
+        }
+        if ("cross-site".equalsIgnoreCase(site) || origin == null) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         }
         try {

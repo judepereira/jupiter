@@ -42,9 +42,15 @@ public class McpOAuthCredentials {
             future = owner;
             try {
                 owner.complete(refresh(projectId, serverId, expectedUrl, snapshot));
-            } catch (Throwable failure) {
+            } catch (Exception failure) {
                 owner.completeExceptionally(failure);
+            } catch (Error failure) {
+                owner.completeExceptionally(failure);
+                throw failure;
             } finally {
+                if (!owner.isDone()) {
+                    owner.cancel(false);
+                }
                 refreshes.remove(serverId, owner);
             }
         }

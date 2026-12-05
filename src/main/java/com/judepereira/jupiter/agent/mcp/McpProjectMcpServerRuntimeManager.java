@@ -4,6 +4,7 @@ import com.judepereira.jupiter.agent.llm.dto.ToolDefinition;
 import com.judepereira.jupiter.persistence.AppStateService;
 import com.judepereira.jupiter.persistence.Persistence.McpServerView;
 import com.judepereira.jupiter.security.RuntimeEnvironment;
+import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -134,6 +135,28 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         }
     }
 
+    @PreDestroy
+    public void close() {
+        Throwable failure = null;
+        for (Long projectId : List.copyOf(runtimes.keySet())) {
+            try {
+                closeProject(projectId);
+            } catch (RuntimeException | Error closeFailure) {
+                if (failure == null) {
+                    failure = closeFailure;
+                } else {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException exception) {
+            throw exception;
+        }
+    }
+
     @Override
     public void onStatusChanged(long projectId, long serverId, McpRuntimeEvents.ConnectionStatus status,
             String message) {
@@ -170,23 +193,24 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
 
         private void reload(List<McpServerView> servers) {
             Map<Long, McpProjectMcpServerRuntime> previous = new LinkedHashMap<>(byServerId);
-            Map<Long, McpProjectMcpServerRuntime> next = new LinkedHashMap<>();
             Map<String, String> env = appStateService.loadProjectEnvironmentVariables(projectId);
-            byServerId.clear();
             for (McpServerView server : servers) {
-                McpProjectMcpServerRuntime runtime = previous.remove(server.id());
+                McpProjectMcpServerRuntime runtime = byServerId.get(server.id());
                 if (runtime == null) {
-                    runtime = McpProjectMcpServerRuntime.connect(projectId, server, env, templateResolver,
-                            clientFactory, McpProjectMcpServerRuntimeManager.this);
+                    runtime = McpProjectMcpServerRuntime.create(projectId, server, env, templateResolver, clientFactory,
+                            McpProjectMcpServerRuntimeManager.this);
+                    byServerId.put(server.id(), runtime);
+                    runtime.reconnect();
                 } else {
                     runtime.updateConfiguration(server, env);
                     runtime.reconnect();
                 }
-                next.put(server.id(), runtime);
-                byServerId.put(server.id(), runtime);
+                previous.remove(server.id());
             }
-            for (McpProjectMcpServerRuntime removed : previous.values()) {
-                removed.close();
+            for (Map.Entry<Long, McpProjectMcpServerRuntime> removed : previous.entrySet()) {
+                if (byServerId.remove(removed.getKey(), removed.getValue())) {
+                    removed.getValue().close();
+                }
             }
         }
 
@@ -245,10 +269,28 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         }
 
         private void close() {
-            for (McpProjectMcpServerRuntime runtime : byServerId.values()) {
-                runtime.close();
+            Throwable failure = null;
+            try {
+                for (McpProjectMcpServerRuntime runtime : byServerId.values()) {
+                    try {
+                        runtime.close();
+                    } catch (RuntimeException | Error closeFailure) {
+                        if (failure == null) {
+                            failure = closeFailure;
+                        } else {
+                            failure.addSuppressed(closeFailure);
+                        }
+                    }
+                }
+            } finally {
+                byServerId.clear();
             }
-            byServerId.clear();
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            if (failure instanceof RuntimeException exception) {
+                throw exception;
+            }
         }
     }
 }

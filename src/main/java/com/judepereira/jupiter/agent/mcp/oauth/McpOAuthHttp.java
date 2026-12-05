@@ -35,13 +35,31 @@ public class McpOAuthHttp implements AutoCloseable {
                 .setDefaultConnectionConfig(ConnectionConfig.custom().setConnectTimeout(Timeout.of(REQUEST_TIMEOUT))
                         .setSocketTimeout(Timeout.of(REQUEST_TIMEOUT)).build())
                 .setMaxConnTotal(MAX_CONNECTIONS).setMaxConnPerRoute(MAX_CONNECTIONS).build();
-        this.client = HttpClients.custom().setConnectionManager(connectionManager)
-                .setDefaultRequestConfig(RequestConfig.custom().setConnectionRequestTimeout(Timeout.of(REQUEST_TIMEOUT))
-                        .setResponseTimeout(Timeout.of(REQUEST_TIMEOUT)).build())
-                .disableRedirectHandling().disableAutomaticRetries().disableCookieManagement().disableAuthCaching()
-                .evictExpiredConnections().evictIdleConnections(TimeValue.ofSeconds(30)).build();
-        HttpComponentsClientHttpRequestFactory factory = new HttpComponentsClientHttpRequestFactory(client);
-        this.requestFactory = (uri, method) -> factory.createRequest(validate(uri), method);
+        CloseableHttpClient builtClient = null;
+        try {
+            builtClient = HttpClients.custom().setConnectionManager(connectionManager)
+                    .setDefaultRequestConfig(
+                            RequestConfig.custom().setConnectionRequestTimeout(Timeout.of(REQUEST_TIMEOUT))
+                                    .setResponseTimeout(Timeout.of(REQUEST_TIMEOUT)).build())
+                    .disableRedirectHandling().disableAutomaticRetries().disableCookieManagement().disableAuthCaching()
+                    .evictExpiredConnections().evictIdleConnections(TimeValue.ofSeconds(30)).build();
+            HttpComponentsClientHttpRequestFactory factory = new HttpComponentsClientHttpRequestFactory(builtClient);
+            this.requestFactory = (uri, method) -> factory.createRequest(validate(uri), method);
+            this.client = builtClient;
+        } catch (RuntimeException | Error failure) {
+            try {
+                if (builtClient != null) {
+                    builtClient.close();
+                } else {
+                    connectionManager.close();
+                }
+            } catch (IOException | RuntimeException | Error closeFailure) {
+                if (closeFailure != failure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
+        }
     }
 
     public URI validate(URI uri) {

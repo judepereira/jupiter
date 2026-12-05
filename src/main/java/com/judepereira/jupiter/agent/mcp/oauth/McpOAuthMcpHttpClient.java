@@ -58,8 +58,11 @@ public final class McpOAuthMcpHttpClient implements HttpClient {
         Thread.ofVirtual().start(() -> {
             try {
                 result.complete(dispatch(request));
-            } catch (Throwable failure) {
+            } catch (Exception failure) {
+                result.completeExceptionally(sanitized(failure));
+            } catch (Error failure) {
                 result.completeExceptionally(failure);
+                throw failure;
             }
         });
         return result;
@@ -78,8 +81,14 @@ public final class McpOAuthMcpHttpClient implements HttpClient {
                     }
                 }
                 listener.onClose();
-            } catch (Throwable failure) {
+            } catch (Exception failure) {
                 listener.onError(sanitized(failure));
+            } catch (Error failure) {
+                try {
+                    listener.onError(sanitized(failure));
+                } finally {
+                    throw failure;
+                }
             }
         });
     }
@@ -181,8 +190,14 @@ public final class McpOAuthMcpHttpClient implements HttpClient {
                     } finally {
                         active.compareAndSet(response, null);
                     }
-                } catch (Throwable failure) {
+                } catch (Exception failure) {
                     events.closeExceptionally(sanitized(failure));
+                } catch (Error failure) {
+                    try {
+                        events.closeExceptionally(failure);
+                    } finally {
+                        throw failure;
+                    }
                 }
             }));
         };

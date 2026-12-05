@@ -14,8 +14,6 @@ import com.judepereira.jupiter.persistence.Persistence.McpOAuthState;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
-import java.net.CookieManager;
-import java.net.CookiePolicy;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -46,7 +44,6 @@ import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 class McpOAuthWireE2ETest extends E2ETestSupport {
-    private static final String CALLBACK = "https://jupiter.example/ui/settings/mcp/oauth/callback";
 
     @Test
     void discoversRegistersAndCompletesAuthorizationCodeGrantAgainstWireProvider(@TempDir Path tempDir)
@@ -102,100 +99,137 @@ class McpOAuthWireE2ETest extends E2ETestSupport {
         provider.start();
         try (E2ETestSupport.RunningApp app = startApp(Files.createDirectories(tempDir.resolve("home")),
                 tempDir.resolve("state.db"),
-                Map.of("jupiter.mcp.oauth.redirect-uri", CALLBACK, "test.mcp.oauth.port", Integer.toString(port),
-                        "jupiter.http-auth.username", "e2e-user", "jupiter.http-auth.password", "e2e-password"),
+                Map.of("test.mcp.oauth.port", Integer.toString(port), "jupiter.http-auth.username", "e2e-user",
+                        "jupiter.http-auth.password", "e2e-password", "server.forward-headers-strategy", "native",
+                        "server.tomcat.remoteip.internal-proxies", "127\\.0\\.0\\.1",
+                        "server.tomcat.remoteip.protocol-header-https-value", "https",
+                        "server.tomcat.remoteip.host-header", "X-Forwarded-Host", "server.tomcat.remoteip.port-header",
+                        "X-Forwarded-Port"),
                 WireConfig.class)) {
             AppStateService state = app.context().getBean(AppStateService.class);
             long projectId = state.addOrReopenProject("OAuth MCP project", tempDir.toString()).id();
             var server = state.createMcpServer("Wire MCP", resource, true, List.of(), List.of(projectId));
             state.updateMcpServerAuthType(server.id(), McpAuthType.OAUTH);
             McpOAuthService oauth = app.context().getBean(McpOAuthService.class);
-            CookieManager cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
-            HttpClient browser = HttpClient.newBuilder().cookieHandler(cookies)
-                    .followRedirects(HttpClient.Redirect.NEVER).build();
-            String appOrigin = URI.create(app.baseUrl()).getAuthority();
-            HttpRequest connectRequest = HttpRequest
-                    .newBuilder(URI.create(app.baseUrl() + "/ui/settings/mcp/oauth/" + server.id() + "/connect"))
-                    .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
-                    .header("Origin", "http://" + appOrigin).header("Sec-Fetch-Site", "same-origin")
-                    .POST(HttpRequest.BodyPublishers.noBody()).build();
-            HttpResponse<String> connectResponse = browser.send(connectRequest, HttpResponse.BodyHandlers.ofString());
-            assertThat(connectResponse.statusCode()).isEqualTo(302);
-            assertThat(connectResponse.headers().firstValue("Cache-Control")).contains("no-store");
-            assertThat(cookies.getCookieStore().getCookies()).isNotEmpty();
-            URI authorization = URI.create(connectResponse.headers().firstValue("Location").orElseThrow());
-            String query = URLDecoder.decode(authorization.getRawQuery(), StandardCharsets.UTF_8);
-            assertThat(authorization.getHost()).isEqualTo("auth.example");
-            assertThat(query).contains("code_challenge_method=S256", "resource=" + resource, "redirect_uri=" + CALLBACK,
-                    "client_id=wire-client");
-            String stateValue = parameter(authorization.getRawQuery(), "state");
-            String challenge = parameter(authorization.getRawQuery(), "code_challenge");
-            URI callbackUri = URI.create(app.baseUrl() + "/ui/settings/mcp/oauth/callback?state="
-                    + URLEncoder.encode(stateValue, StandardCharsets.UTF_8) + "&iss="
-                    + URLEncoder.encode(issuer, StandardCharsets.UTF_8) + "&code=wire-code");
-            HttpResponse<String> callbackResponse = browser.send(
-                    HttpRequest.newBuilder(callbackUri)
-                            .header("Authorization", basicCredentials("e2e-user", "e2e-password")).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
-            assertThat(callbackResponse.statusCode()).isEqualTo(302);
-            assertThat(callbackResponse.headers().firstValue("Location").orElseThrow())
-                    .contains("settings=mcp&oauth=connected");
-            assertThat(callbackResponse.headers().firstValue("Cache-Control")).contains("no-store");
-            assertThat(callbackResponse.headers().firstValue("Referrer-Policy")).contains("no-referrer");
-            assertThat(new ObjectMapper().readTree(registration.get()).path("redirect_uris").get(0).asText())
-                    .isEqualTo(CALLBACK);
-            String verifier = parameter(tokenRequest.get(), "code_verifier");
-            String verifierHash = Base64.getUrlEncoder().withoutPadding().encodeToString(
-                    MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.UTF_8)));
-            assertThat(tokenRequest.get()).contains("grant_type=authorization_code", "code=wire-code",
-                    "resource=" + URLEncoder.encode(resource, StandardCharsets.UTF_8));
-            assertThat(verifierHash).isEqualTo(challenge);
-            McpProjectMcpServerRuntimeManager manager = app.context().getBean(McpProjectMcpServerRuntimeManager.class);
-            manager.reloadProject(projectId);
-            var snapshot = manager.snapshot(projectId);
-            assertThat(snapshot.toolDefinitions())
-                    .as("runtime diagnostics: %s; wire: %s", manager.discoveredServers(), mcpWire.get())
-                    .extracting("name").containsExactly("mcp__wire_mcp__echo");
-            var execution = snapshot.executors().get("mcp__wire_mcp__echo").execute(Map.of("text", "wire proof"),
-                    new ToolExecutionContext(null, false, false, 0, null, null, null, "call-1", Map.of(), Set.of(),
-                            null, null));
-            assertThat(execution.isSuccess()).isTrue();
-            assertThat(execution.getText()).contains("wire proof");
-            String rawOAuthState = app.context().getBean(JdbcTemplate.class)
-                    .queryForObject("SELECT oauth_state_json FROM mcp_servers WHERE id = ?", String.class, server.id());
-            assertThat(rawOAuthState).doesNotContain("wire-access", "wire-refresh", "wire-client");
-            var persisted = state.getMcpOAuth(server.id()).orElseThrow().state();
-            assertThat(persisted.accessToken()).isEqualTo("wire-access");
-            assertThat(persisted.refreshToken()).isEqualTo("wire-refresh");
-            var expired = new McpOAuthState(persisted.issuer(), persisted.authorizationEndpoint(),
-                    persisted.tokenEndpoint(), persisted.clientId(), persisted.redirectUri(), persisted.resource(),
-                    persisted.issuerParameterSupported(), persisted.scopes(), null, persisted.refreshToken(), null);
-            assertThat(state.saveMcpOAuth(server.id(), state.getMcpOAuth(server.id()).orElseThrow().generation(),
-                    state.getMcpOAuth(server.id()).orElseThrow().revision(), expired)).isTrue();
-            execution = snapshot.executors().get("mcp__wire_mcp__echo").execute(Map.of("text", "refreshed proof"),
-                    new ToolExecutionContext(null, false, false, 0, null, null, null, "call-refresh", Map.of(),
-                            Set.of(), null, null));
-            assertThat(execution.isSuccess()).isTrue();
-            assertThat(execution.getText()).contains("refreshed proof");
-            assertThat(tokenRequest.get()).contains("grant_type=refresh_token", "refresh_token=wire-refresh",
-                    "resource=" + URLEncoder.encode(resource, StandardCharsets.UTF_8));
-            assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().accessToken()).isEqualTo("rotated-access");
-            assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().refreshToken())
-                    .isEqualTo("rotated-refresh");
-            manager.closeProject(projectId);
-            assertThat(state.loadEnabledMcpServersForProject(projectId)).extracting("id").contains(server.id());
-            assertThat(registrations.get()).isEqualTo(1);
-            assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().clientId()).isEqualTo("wire-client");
-            Assertions
-                    .assertThatThrownBy(() -> snapshot.executors().get("mcp__wire_mcp__echo")
-                            .execute(Map.of(), new ToolExecutionContext(null, false, false, 0, null, null, null,
-                                    "call-2", Map.of(), Set.of(), null, null)))
-                    .isInstanceOf(IllegalStateException.class);
-            assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().accessToken()).isEqualTo("rotated-access");
-            assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().refreshToken())
-                    .isEqualTo("rotated-refresh");
-            Assertions.assertThatThrownBy(() -> oauth.complete("browser-binding", stateValue, null, "wire-code", null))
-                    .isInstanceOf(RuntimeException.class);
+            try (HttpClient browser = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()) {
+                String appOrigin = "https://jupiter.example:8443";
+                String callback = appOrigin + "/ui/settings/mcp/oauth/callback";
+                String loopbackBaseUrl = app.baseUrl().replace("localhost", "127.0.0.1");
+                URI connectUri = URI.create(loopbackBaseUrl + "/ui/settings/mcp/oauth/" + server.id() + "/connect");
+                HttpRequest mismatchedOriginConnectRequest = HttpRequest.newBuilder(connectUri)
+                        .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
+                        .header("Origin", "https://other.example:8443").header("Sec-Fetch-Site", "same-origin")
+                        .header("X-Forwarded-Proto", "https").header("X-Forwarded-Host", "jupiter.example")
+                        .header("X-Forwarded-Port", "8443").POST(HttpRequest.BodyPublishers.noBody()).build();
+                HttpResponse<String> rejectedConnectResponse = browser.send(mismatchedOriginConnectRequest,
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(rejectedConnectResponse.statusCode()).isEqualTo(403);
+                assertThat(registrations.get()).isZero();
+
+                HttpRequest connectRequest = HttpRequest.newBuilder(connectUri)
+                        .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
+                        .header("Origin", appOrigin).header("Sec-Fetch-Site", "same-origin")
+                        .header("X-Forwarded-Proto", "https").header("X-Forwarded-Host", "jupiter.example")
+                        .header("X-Forwarded-Port", "8443").POST(HttpRequest.BodyPublishers.noBody()).build();
+                HttpResponse<String> connectResponse = browser.send(connectRequest,
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(connectResponse.statusCode()).isEqualTo(302);
+                assertThat(connectResponse.headers().firstValue("Cache-Control")).contains("no-store");
+                // The HTTPS-only callback cookie cannot be sent by an HTTP client jar over this
+                // loopback fixture.
+                String sessionCookie = connectResponse.headers().firstValue("Set-Cookie").orElseThrow().split(";",
+                        2)[0];
+                assertThat(connectResponse.headers().firstValue("Set-Cookie").orElseThrow()).contains("Secure");
+                URI authorization = URI.create(connectResponse.headers().firstValue("Location").orElseThrow());
+                String query = URLDecoder.decode(authorization.getRawQuery(), StandardCharsets.UTF_8);
+                assertThat(authorization.getHost()).isEqualTo("auth.example");
+                assertThat(query).contains("code_challenge_method=S256", "resource=" + resource,
+                        "redirect_uri=" + callback, "client_id=wire-client");
+                assertThat(parameter(authorization.getRawQuery(), "redirect_uri")).isEqualTo(callback);
+                String stateValue = parameter(authorization.getRawQuery(), "state");
+                String challenge = parameter(authorization.getRawQuery(), "code_challenge");
+                URI callbackUri = URI.create(loopbackBaseUrl + "/ui/settings/mcp/oauth/callback?state="
+                        + URLEncoder.encode(stateValue, StandardCharsets.UTF_8) + "&iss="
+                        + URLEncoder.encode(issuer, StandardCharsets.UTF_8) + "&code=wire-code");
+                HttpResponse<String> mismatchedCallback = browser.send(HttpRequest.newBuilder(callbackUri)
+                        .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
+                        .header("Cookie", sessionCookie).header("X-Forwarded-Proto", "https")
+                        .header("X-Forwarded-Host", "jupiter.example").header("X-Forwarded-Port", "9443").GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(mismatchedCallback.statusCode()).isEqualTo(302);
+                assertThat(mismatchedCallback.headers().firstValue("Location").orElseThrow()).contains("oauth=failed");
+                assertThat(tokenRequest.get()).isNull();
+                HttpResponse<String> callbackResponse = browser.send(HttpRequest.newBuilder(callbackUri)
+                        .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
+                        .header("Cookie", sessionCookie).header("X-Forwarded-Proto", "https")
+                        .header("X-Forwarded-Host", "jupiter.example").header("X-Forwarded-Port", "8443").GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(callbackResponse.statusCode()).isEqualTo(302);
+                assertThat(callbackResponse.headers().firstValue("Location").orElseThrow())
+                        .contains("settings=mcp&oauth=connected");
+                assertThat(callbackResponse.headers().firstValue("Cache-Control")).contains("no-store");
+                assertThat(callbackResponse.headers().firstValue("Referrer-Policy")).contains("no-referrer");
+                assertThat(new ObjectMapper().readTree(registration.get()).path("redirect_uris").get(0).asText())
+                        .isEqualTo(callback);
+                String verifier = parameter(tokenRequest.get(), "code_verifier");
+                String verifierHash = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                        MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.UTF_8)));
+                assertThat(tokenRequest.get()).contains("grant_type=authorization_code", "code=wire-code",
+                        "resource=" + URLEncoder.encode(resource, StandardCharsets.UTF_8));
+                assertThat(parameter(tokenRequest.get(), "redirect_uri")).isEqualTo(callback);
+                assertThat(verifierHash).isEqualTo(challenge);
+                McpProjectMcpServerRuntimeManager manager = app.context()
+                        .getBean(McpProjectMcpServerRuntimeManager.class);
+                manager.reloadProject(projectId);
+                var snapshot = manager.snapshot(projectId);
+                assertThat(snapshot.toolDefinitions())
+                        .as("runtime diagnostics: %s; wire: %s", manager.discoveredServers(), mcpWire.get())
+                        .extracting("name").containsExactly("mcp__wire_mcp__echo");
+                var execution = snapshot.executors().get("mcp__wire_mcp__echo").execute(Map.of("text", "wire proof"),
+                        new ToolExecutionContext(null, false, false, 0, null, null, null, "call-1", Map.of(), Set.of(),
+                                null, null));
+                assertThat(execution.isSuccess()).isTrue();
+                assertThat(execution.getText()).contains("wire proof");
+                String rawOAuthState = app.context().getBean(JdbcTemplate.class).queryForObject(
+                        "SELECT oauth_state_json FROM mcp_servers WHERE id = ?", String.class, server.id());
+                assertThat(rawOAuthState).doesNotContain("wire-access", "wire-refresh", "wire-client");
+                var persisted = state.getMcpOAuth(server.id()).orElseThrow().state();
+                assertThat(persisted.accessToken()).isEqualTo("wire-access");
+                assertThat(persisted.refreshToken()).isEqualTo("wire-refresh");
+                var expired = new McpOAuthState(persisted.issuer(), persisted.authorizationEndpoint(),
+                        persisted.tokenEndpoint(), persisted.clientId(), persisted.redirectUri(), persisted.resource(),
+                        persisted.issuerParameterSupported(), persisted.scopes(), null, persisted.refreshToken(), null);
+                assertThat(state.saveMcpOAuth(server.id(), state.getMcpOAuth(server.id()).orElseThrow().generation(),
+                        state.getMcpOAuth(server.id()).orElseThrow().revision(), expired)).isTrue();
+                execution = snapshot.executors().get("mcp__wire_mcp__echo").execute(Map.of("text", "refreshed proof"),
+                        new ToolExecutionContext(null, false, false, 0, null, null, null, "call-refresh", Map.of(),
+                                Set.of(), null, null));
+                assertThat(execution.isSuccess()).isTrue();
+                assertThat(execution.getText()).contains("refreshed proof");
+                assertThat(tokenRequest.get()).contains("grant_type=refresh_token", "refresh_token=wire-refresh",
+                        "resource=" + URLEncoder.encode(resource, StandardCharsets.UTF_8));
+                assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().accessToken())
+                        .isEqualTo("rotated-access");
+                assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().refreshToken())
+                        .isEqualTo("rotated-refresh");
+                manager.closeProject(projectId);
+                assertThat(state.loadEnabledMcpServersForProject(projectId)).extracting("id").contains(server.id());
+                assertThat(registrations.get()).isEqualTo(1);
+                assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().clientId()).isEqualTo("wire-client");
+                Assertions
+                        .assertThatThrownBy(
+                                () -> snapshot.executors().get("mcp__wire_mcp__echo").execute(Map.of(),
+                                        new ToolExecutionContext(null, false, false, 0, null, null, null, "call-2",
+                                                Map.of(), Set.of(), null, null)))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().accessToken())
+                        .isEqualTo("rotated-access");
+                assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().refreshToken())
+                        .isEqualTo("rotated-refresh");
+                Assertions.assertThatThrownBy(() -> oauth.complete(URI.create(callback), "browser-binding", stateValue,
+                        null, "wire-code", null)).isInstanceOf(RuntimeException.class);
+            }
+
         } finally {
             provider.stop(0);
         }

@@ -31,26 +31,16 @@ Avoid aggressive buffering and short idle timeouts on streaming routes.
 
 Basic authentication does not encrypt traffic, so use HTTPS outside a trusted local network.
 
-## OAuth Callback for MCP Servers
-
-If you configure an OAuth-protected MCP server, set `JUPITER_MCP_OAUTH_REDIRECT_URI` to the exact public HTTPS URI that
-browsers can reach, ending in `/ui/settings/mcp/oauth/callback`, for example:
-
-```text
-https://jupiter.example.com/ui/settings/mcp/oauth/callback
-```
-
-The URI must match the externally served scheme, hostname, port, and path. Configure the reverse proxy and public DNS so
-the callback route reaches Jupiter, and ensure the OAuth server can complete the browser redirect. This is a distinct
-configuration from the URL of the MCP server. Jupiter itself needs outbound HTTPS access to the MCP endpoint and its
-advertised OAuth metadata, registration, authorization, and token endpoints. See [MCP Servers](MCP-Servers) for the
-connection flow and supported OAuth compatibility.
-
-The repository's Docker entrypoint passes through environment variables not reserved by the launcher, so
-`JUPITER_MCP_OAUTH_REDIRECT_URI` can be supplied as a container environment variable. The repository does not show
-additional deployment-script passthrough configuration; deployments that wrap or filter container environments must
-explicitly forward this variable. In the application, the setting is read as `jupiter.mcp.oauth.redirect-uri`; Spring's
-environment-variable mapping supports the documented uppercase/underscore form.
+For OAuth-protected MCP servers, Jupiter builds the browser callback URL from the effective HTTPS servlet request
+scheme, host, port, and context path, then appends the dedicated callback path. Direct TLS deployments should admit only
+the intended public host. Behind a TLS-terminating proxy, configure the edge to admit only that host and replace or
+strip client-supplied forwarding headers. Keep the backend reachable only through the proxy, or configure Tomcat to
+trust only the actual proxy peers. Native forwarded-header handling is opt-in: set
+`SERVER_FORWARD_HEADERS_STRATEGY=native`, `SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES` to the actual trusted-peer pattern,
+and configure the Tomcat protocol, host, and port headers to match the proxy's forwarded values
+(`SERVER_TOMCAT_REMOTEIP_PROTOCOL_HEADER_HTTPS_VALUE`, `SERVER_TOMCAT_REMOTEIP_HOST_HEADER`, and
+`SERVER_TOMCAT_REMOTEIP_PORT_HEADER`). Never use a trust pattern that admits untrusted clients. See
+[MCP Servers](MCP-Servers) for OAuth setup and compatibility.
 
 ## Trust Model
 

@@ -236,6 +236,28 @@ class McpProjectMcpServerRuntimeManagerTest {
         assertEquals(List.of("mcp__server__one"), names(manager.snapshot(2L)));
     }
 
+    @Test
+    void failed_reload_retains_new_runtime_for_later_cleanup() throws Exception {
+        AppStateService state = mock(AppStateService.class);
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        McpClient client = mock(McpClient.class);
+        when(client.listTools()).thenReturn(tools("same", "same"));
+        doNothing().when(client).close();
+        when(state.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(server(10L, "server", Set.of())));
+        when(state.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
+        McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
+                (projectId, serverId, clientKey, url, headers, oauth, listener) -> client,
+                new RuntimeEnvironment(Map.of()));
+
+        assertThrows(McpToolCollisionException.class, () -> manager.reloadProject(1L));
+
+        assertEquals(Map.of(10L, McpRuntimeEvents.ConnectionStatus.FAILED), manager.connectionStatuses(1L));
+        assertEquals(1, manager.discoveredServers().size());
+        manager.closeProject(1L);
+        verify(client).close();
+        assertTrue(manager.connectionStatuses(1L).isEmpty());
+    }
+
     private static List<ToolSpecification> tools(String... names) {
         return Arrays.stream(names).map(name -> ToolSpecification.builder().name(name).description(name)
                 .parameters(JsonObjectSchema.builder().build()).build()).toList();

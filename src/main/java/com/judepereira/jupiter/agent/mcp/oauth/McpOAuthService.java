@@ -23,7 +23,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -57,50 +56,34 @@ public class McpOAuthService {
     private final AppStateService persistence;
     private final McpOAuthHttp http;
     private final ObjectMapper mapper;
-    private final String redirectUri;
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
     private final Object[] registrationLocks = IntStream.range(0, 64).mapToObj(ignored -> new Object()).toArray();
     private final SecureRandom random = new SecureRandom();
 
-    public McpOAuthService(AppStateService persistence, McpOAuthHttp http, ObjectMapper mapper,
-            @Value("${jupiter.mcp.oauth.redirect-uri:}") String redirectUri) {
+    public McpOAuthService(AppStateService persistence, McpOAuthHttp http, ObjectMapper mapper) {
         this.persistence = persistence;
         this.http = http;
         this.mapper = mapper;
-        this.redirectUri = redirectUri;
     }
 
-    public boolean configured() {
-        try {
-            validateRedirect();
-            return true;
-        } catch (RuntimeException exception) {
-            return false;
-        }
-    }
-
-    public URI begin(long serverId, String browserBinding, String selectedIssuer) {
+    public URI begin(long serverId, URI callback, String browserBinding, String selectedIssuer) {
+        requireCallback(callback);
         requireBinding(browserBinding);
-        URI callback = validateRedirect();
         Persistence.McpOAuthSnapshot snapshot = persistence.getMcpOAuth(serverId)
                 .orElseThrow(() -> failure(McpOAuthException.Kind.DISCOVERY));
         if (snapshot.state() != null && isUsable(snapshot.state(), snapshot.url(), callback, selectedIssuer)) {
             return authorization(snapshot, snapshot.state(), browserBinding);
         }
-        if (hasTokens(snapshot.state()) && selectedIssuer != null && !selectedIssuer.isBlank()
-                && !selectedIssuer.equals(snapshot.state().issuer())) {
-            throw new McpOAuthException(McpOAuthException.Kind.AUTHORIZATION,
-                    "Disconnect this MCP server before switching authorization servers");
+        if (hasTokens(snapshot.state())) {
+            throw reconnectRequired();
         }
         synchronized (registrationLocks[Math.floorMod(Long.hashCode(serverId), registrationLocks.length)]) {
             snapshot = persistence.getMcpOAuth(serverId).orElseThrow(() -> failure(McpOAuthException.Kind.DISCOVERY));
             if (snapshot.state() != null && isUsable(snapshot.state(), snapshot.url(), callback, selectedIssuer)) {
                 return authorization(snapshot, snapshot.state(), browserBinding);
             }
-            if (hasTokens(snapshot.state()) && selectedIssuer != null && !selectedIssuer.isBlank()
-                    && !selectedIssuer.equals(snapshot.state().issuer())) {
-                throw new McpOAuthException(McpOAuthException.Kind.AUTHORIZATION,
-                        "Disconnect this MCP server before switching authorization servers");
+            if (hasTokens(snapshot.state())) {
+                throw reconnectRequired();
             }
             Discovery discovery;
             try {
@@ -127,7 +110,8 @@ public class McpOAuthService {
         }
     }
 
-    public long complete(String browserBinding, String state, String iss, String code, String error) {
+    public long complete(URI callback, String browserBinding, String state, String iss, String code, String error) {
+        requireCallback(callback);
         Pending transaction = state == null ? null : pending.get(state);
         if (transaction == null || browserBinding == null || !transaction.binding().equals(browserBinding)
                 || Instant.now().isAfter(transaction.created().plus(STATE_TTL))) {
@@ -142,6 +126,9 @@ public class McpOAuthService {
             throw failure(McpOAuthException.Kind.AUTHORIZATION);
         }
         if (transaction.issuerParameterSupported() && !transaction.issuer().equals(iss)) {
+            throw failure(McpOAuthException.Kind.AUTHORIZATION);
+        }
+        if (!transaction.redirectUri().equals(callback.toString())) {
             throw failure(McpOAuthException.Kind.AUTHORIZATION);
         }
         if (!pending.remove(state, transaction)) {
@@ -332,21 +319,18 @@ public class McpOAuthService {
                 && (selectedIssuer == null || selectedIssuer.isBlank() || selectedIssuer.equals(state.issuer()));
     }
 
-    private URI validateRedirect() {
-        try {
-            URI uri = URI.create(redirectUri);
-            String path = uri.getRawPath();
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || !uri.isAbsolute() || uri.getRawFragment() != null
-                    || uri.getRawQuery() != null || uri.getHost() == null || uri.getRawUserInfo() != null
-                    || path == null || !(path.equals("/ui/settings/mcp/oauth/callback")
-                            || path.endsWith("/ui/settings/mcp/oauth/callback"))) {
-                throw new IllegalArgumentException();
-            }
-            return uri;
-        } catch (RuntimeException exception) {
+    private void requireCallback(URI uri) {
+        if (uri == null || !uri.isAbsolute() || !"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
+                || uri.getPort() < -1 || uri.getPort() == 0 || uri.getPort() > 65535) {
             throw new McpOAuthException(McpOAuthException.Kind.CONFIGURATION,
-                    "A valid HTTPS OAuth redirect URI is required");
+                    "A valid HTTPS OAuth callback is required");
         }
+    }
+
+    private McpOAuthException reconnectRequired() {
+        return new McpOAuthException(McpOAuthException.Kind.AUTHORIZATION,
+                "Disconnect and reconnect this MCP server from its original public origin");
     }
 
     private RestClient plainClient() {

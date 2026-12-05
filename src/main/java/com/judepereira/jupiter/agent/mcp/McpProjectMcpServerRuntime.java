@@ -44,13 +44,11 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
         this.runtimeListener = runtimeListener;
     }
 
-    static McpProjectMcpServerRuntime connect(long projectId, Persistence.McpServerView server,
+    static McpProjectMcpServerRuntime create(long projectId, Persistence.McpServerView server,
             Map<String, String> projectEnvironmentVariables, McpTemplateResolver templateResolver,
             McpClientFactory clientFactory, McpRuntimeListener runtimeListener) {
-        McpProjectMcpServerRuntime runtime = new McpProjectMcpServerRuntime(projectId, server,
-                projectEnvironmentVariables, templateResolver, clientFactory, runtimeListener);
-        runtime.reconnect();
-        return runtime;
+        return new McpProjectMcpServerRuntime(projectId, server, projectEnvironmentVariables, templateResolver,
+                clientFactory, runtimeListener);
     }
 
     synchronized void updateConfiguration(Persistence.McpServerView server,
