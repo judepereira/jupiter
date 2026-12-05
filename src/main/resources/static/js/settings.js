@@ -126,12 +126,16 @@ function serializeMcpCatalog(form) {
                 return Number(option.value);
             },
         );
-        const headers = Array.from(server.querySelectorAll("[data-mcp-server-header-row]")).map(function (row) {
-            return {
-                name: row.querySelector("[data-mcp-server-header-name]")?.value ?? "",
-                value: row.querySelector("[data-mcp-server-header-value]")?.value ?? "",
-            };
-        });
+        const authType = server.querySelector("[data-mcp-server-auth-type]")?.value ?? "HEADERS";
+        const headers =
+            authType === "OAUTH"
+                ? []
+                : Array.from(server.querySelectorAll("[data-mcp-server-header-row]")).map(function (row) {
+                      return {
+                          name: row.querySelector("[data-mcp-server-header-name]")?.value ?? "",
+                          value: row.querySelector("[data-mcp-server-header-value]")?.value ?? "",
+                      };
+                  });
 
         const disabledToolNames = new Set(
             Array.from(server.querySelectorAll("[data-mcp-disabled-tool]")).map(function (input) {
@@ -152,6 +156,7 @@ function serializeMcpCatalog(form) {
             enabled: enabled,
             exposedProjectIds: exposedProjectIds,
             headers: headers,
+            authType: authType,
         };
         if (idField) {
             serverData.id = Number(idField);
@@ -159,6 +164,21 @@ function serializeMcpCatalog(form) {
         servers.push(serverData);
     });
     return JSON.stringify({ servers: servers });
+}
+
+function updateMcpAuthFields(server) {
+    const authType = server.querySelector("[data-mcp-server-auth-type]")?.value ?? "HEADERS";
+    const headers = server.querySelector("[data-settings-mcp-headers]");
+    const url = server.querySelector("[data-mcp-server-url]");
+    if (headers) {
+        headers.hidden = authType === "OAUTH";
+    }
+    if (url) {
+        url.required = authType === "OAUTH";
+        if (authType === "OAUTH") {
+            url.value = url.value.trim();
+        }
+    }
 }
 
 function handleMcpClick(event) {
@@ -193,6 +213,29 @@ function handleMcpClick(event) {
     removeMcpHeader(target);
 }
 
+function submitMcpOAuthAction(button) {
+    const action = button?.dataset.mcpOauthAction;
+    const url = button?.dataset.mcpOauthUrl;
+    if (!url || (action !== "connect" && action !== "disconnect")) {
+        return;
+    }
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = url;
+    form.dataset.mcpOauthActionForm = action;
+    document.body.appendChild(form);
+    form.submit();
+}
+
+function handleMcpOAuthClick(event) {
+    const button = event.target?.closest?.("[data-mcp-oauth-action]");
+    if (!button) {
+        return;
+    }
+    event.preventDefault();
+    submitMcpOAuthAction(button);
+}
+
 function handleMcpFormSubmit(event) {
     const form = event.target && event.target.matches ? event.target : null;
     if (!form || !form.matches("[data-settings-mcp-form]")) {
@@ -204,6 +247,19 @@ function handleMcpFormSubmit(event) {
     }
 }
 
+document.addEventListener(
+    "change",
+    function (event) {
+        const select =
+            event.target && event.target.closest ? event.target.closest("[data-mcp-server-auth-type]") : null;
+        if (select) {
+            updateMcpAuthFields(select.closest("[data-settings-mcp-server]"));
+        }
+    },
+    true,
+);
 document.addEventListener("click", handleEnvironmentVariableClick, true);
+document.querySelectorAll("[data-settings-mcp-server]").forEach(updateMcpAuthFields);
 document.addEventListener("click", handleMcpClick, true);
+document.addEventListener("click", handleMcpOAuthClick, true);
 document.addEventListener("submit", handleMcpFormSubmit, true);

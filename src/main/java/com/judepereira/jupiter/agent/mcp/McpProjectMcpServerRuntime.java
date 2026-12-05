@@ -27,14 +27,16 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
     private final McpTemplateResolver templateResolver;
     private final McpClientFactory clientFactory;
     private final McpRuntimeListener runtimeListener;
+    private long projectId;
 
     private volatile McpClient client;
     private volatile McpRuntimeEvents.ConnectionStatus status = McpRuntimeEvents.ConnectionStatus.CONNECTING;
     private volatile String statusMessage = "connecting";
 
-    private McpProjectMcpServerRuntime(Persistence.McpServerView server,
+    private McpProjectMcpServerRuntime(long projectId, Persistence.McpServerView server,
             Map<String, String> projectEnvironmentVariables, McpTemplateResolver templateResolver,
             McpClientFactory clientFactory, McpRuntimeListener runtimeListener) {
+        this.projectId = projectId;
         this.server = server;
         this.projectEnvironmentVariables = projectEnvironmentVariables;
         this.templateResolver = templateResolver;
@@ -42,11 +44,11 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
         this.runtimeListener = runtimeListener;
     }
 
-    static McpProjectMcpServerRuntime connect(Persistence.McpServerView server,
+    static McpProjectMcpServerRuntime connect(long projectId, Persistence.McpServerView server,
             Map<String, String> projectEnvironmentVariables, McpTemplateResolver templateResolver,
             McpClientFactory clientFactory, McpRuntimeListener runtimeListener) {
-        McpProjectMcpServerRuntime runtime = new McpProjectMcpServerRuntime(server, projectEnvironmentVariables,
-                templateResolver, clientFactory, runtimeListener);
+        McpProjectMcpServerRuntime runtime = new McpProjectMcpServerRuntime(projectId, server,
+                projectEnvironmentVariables, templateResolver, clientFactory, runtimeListener);
         runtime.reconnect();
         return runtime;
     }
@@ -80,7 +82,12 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
             String resolvedUrl = templateResolver.resolve("MCP server URL", server.url(), projectEnvironmentVariables);
             Map<String, String> resolvedHeaders = templateResolver.resolveHeaders(server.headers(),
                     projectEnvironmentVariables);
-            client = clientFactory.create(server.name(), resolvedUrl, resolvedHeaders, new Listener());
+            boolean oauth = server.authType() == Persistence.McpAuthType.OAUTH;
+            if (oauth && !resolvedHeaders.isEmpty()) {
+                throw new IllegalStateException("OAuth MCP server cannot have configured headers");
+            }
+            client = clientFactory.create(projectId, server.id(), server.name(), resolvedUrl, resolvedHeaders, oauth,
+                    new Listener());
             if (refreshTools()) {
                 updateStatus(McpRuntimeEvents.ConnectionStatus.READY, "ready");
             }
@@ -120,7 +127,7 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
                     .filter(definition -> disabledFilteredExecutors.containsKey(definition.getName())).toList();
             discovery = new DiscoveryState(List.copyOf(nextDefinitions), Map.copyOf(nextDiscoveredExecutors),
                     enabledDefinitions, Map.copyOf(disabledFilteredExecutors));
-            runtimeListener.onToolsChanged(server.id());
+            runtimeListener.onToolsChanged(projectId, server.id());
             if (status == McpRuntimeEvents.ConnectionStatus.FAILED
                     || status == McpRuntimeEvents.ConnectionStatus.CONNECTING) {
                 updateStatus(McpRuntimeEvents.ConnectionStatus.READY, "ready");
@@ -189,7 +196,8 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
                 McpProjectToolExecutor currentExecutor = current.executors().get(name);
                 if (status != McpRuntimeEvents.ConnectionStatus.READY || currentExecutor == null
                         || !((McpToolAdapter) currentExecutor).remoteToolName().equals(rawName)
-                        || server.disabledToolNames().contains(rawName)) {
+                        || server.disabledToolNames().contains(rawName)
+                        || !runtimeListener.isToolAvailable(projectId, server.id(), rawName)) {
                     throw new IllegalStateException("MCP tool is unavailable: " + rawName);
                 }
                 return currentExecutor.execute(args, context);
@@ -232,7 +240,7 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
     private void updateStatus(McpRuntimeEvents.ConnectionStatus status, String message) {
         this.status = status;
         this.statusMessage = message;
-        runtimeListener.onStatusChanged(server.id(), status, message);
+        runtimeListener.onStatusChanged(projectId, server.id(), status, message);
     }
 
     private static String safeMessage(Exception e) {
@@ -247,8 +255,10 @@ final class McpProjectMcpServerRuntime implements AutoCloseable {
     }
 
     interface McpRuntimeListener {
-        void onStatusChanged(long serverId, McpRuntimeEvents.ConnectionStatus status, String message);
+        void onStatusChanged(long projectId, long serverId, McpRuntimeEvents.ConnectionStatus status, String message);
 
-        void onToolsChanged(long serverId);
+        void onToolsChanged(long projectId, long serverId);
+
+        boolean isToolAvailable(long projectId, long serverId, String toolName);
     }
 }

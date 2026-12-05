@@ -14,6 +14,7 @@ import com.judepereira.jupiter.command.CommandCatalogService.CommandMutationExce
 import com.judepereira.jupiter.command.CommandStreamService;
 import com.judepereira.jupiter.config.HttpAuthProperties;
 import com.judepereira.jupiter.config.PublicRequestScheme;
+import com.judepereira.jupiter.config.RequestOrigin;
 import com.judepereira.jupiter.git.GitAutoUpdateService;
 import com.judepereira.jupiter.git.ManualGitPullCoordinator;
 import com.judepereira.jupiter.openai.oauth.OpenAiOAuthService;
@@ -30,6 +31,7 @@ import com.judepereira.jupiter.ui.ChatPresentationService.ChatMessage;
 import com.judepereira.jupiter.ui.balloon.SystemBalloonService;
 import com.judepereira.jupiter.ui.rail.WorkspaceRailRefreshService;
 import jakarta.servlet.http.HttpServletRequest;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -41,6 +43,7 @@ import lombok.extern.log4j.Log4j2;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -49,6 +52,9 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @Log4j2
@@ -570,6 +576,16 @@ public class UiController {
         populateSettingsModels(model);
         model.addAttribute("agentPreferences", agentPreferenceService.list());
         model.addAttribute("mcpServers", appStateService.listMcpServers());
+        Map<Long, Boolean> mcpOAuthConnected = new LinkedHashMap<>();
+        for (McpServerView server : appStateService.listMcpServers()) {
+            if (server.authType() == McpAuthType.OAUTH) {
+                mcpOAuthConnected.put(server.id(),
+                        appStateService.getMcpOAuth(server.id())
+                                .map(snapshot -> snapshot.state() != null && snapshot.state().accessToken() != null)
+                                .orElse(false));
+            }
+        }
+        model.addAttribute("mcpOAuthConnected", mcpOAuthConnected);
         Map<Long, McpProjectMcpServerRuntimeManager.DiscoveredServer> discoveredMcpServers = new LinkedHashMap<>();
         if (mcpRuntimeManager != null) {
             for (var discoveredServer : mcpRuntimeManager.discoveredServers()) {
@@ -808,7 +824,34 @@ public class UiController {
 
     @PostMapping("/ui/settings/mcp/apply")
     public String applyMcpSettings(@RequestParam("mcpCatalogJson") String mcpCatalogJson, Model model) {
+        HttpServletRequest request = ((ServletRequestAttributes) RequestContextHolder.currentRequestAttributes())
+                .getRequest();
+        protectMcpPost(request);
         return applyMcpSettingsInternal(mcpCatalogJson, model);
+    }
+
+    private void protectMcpPost(HttpServletRequest request) {
+        String site = request.getHeader("Sec-Fetch-Site");
+        if ("cross-site".equalsIgnoreCase(site)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        }
+        String value = request.getHeader("Origin");
+        boolean strict = value != null;
+        if (value == null) {
+            value = request.getHeader("Referer");
+        }
+        if (value == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        }
+        try {
+            URI uri = URI.create(value);
+            if (!RequestOrigin.matches(uri, request) || uri.getRawUserInfo() != null || (strict
+                    && (!uri.getRawPath().isEmpty() || uri.getRawQuery() != null || uri.getRawFragment() != null))) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+            }
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        }
     }
 
     String applySettingsInternal(String workspaceInitCommands, String commandEnvironmentAllowlist,
@@ -860,7 +903,13 @@ public class UiController {
         Set<Long> payloadServerIds = payload.serverIds();
         List<McpServerPayload> servers = payload.servers() == null ? List.of() : payload.servers();
         for (McpServerPayload server : servers) {
-            List<McpServerHeader> headers = server.headers() == null
+            McpAuthType authType;
+            try {
+                authType = server.authType() == null ? McpAuthType.HEADERS : McpAuthType.valueOf(server.authType());
+            } catch (IllegalArgumentException exception) {
+                throw new IllegalStateException("Invalid MCP authentication type");
+            }
+            List<McpServerHeader> headers = authType == McpAuthType.OAUTH || server.headers() == null
                     ? List.of()
                     : server.headers().stream().map(header -> new McpServerHeader(header.name(), header.value()))
                             .toList();
@@ -871,11 +920,17 @@ public class UiController {
             if (server.id() != null && currentById.containsKey(server.id())) {
                 McpServerView current = currentById.get(server.id());
                 affectedProjects.addAll(current.exposedProjectIds());
-                saved = appStateService.updateMcpServer(server.id(), server.name(), server.url(), server.enabled(),
-                        headers, exposedProjectIds);
+                if (authType == McpAuthType.OAUTH) {
+                    headers = List.of();
+                }
+                saved = appStateService.updateMcpServerCatalog(server.id(), server.name(), server.url(),
+                        server.enabled(), headers, exposedProjectIds, authType);
             } else {
                 saved = appStateService.createMcpServer(server.name(), server.url(), server.enabled(), headers,
                         exposedProjectIds);
+                if (authType == McpAuthType.OAUTH) {
+                    appStateService.updateMcpServerAuthType(saved.id(), authType);
+                }
             }
             if (server.disabledToolNames() != null) {
                 appStateService.updateMcpServerDisabledTools(saved.id(), server.disabledToolNames());
@@ -1044,6 +1099,7 @@ public class UiController {
 
     @PostMapping("/ui/projects/{projectId}/close")
     public String closeProject(@PathVariable long projectId, Model model) {
+        mcpRuntimeManager.closeProject(projectId);
         appStateService.closeProject(projectId);
         AppStateView view = appStateService.loadViewData();
         populateProjectModel(model, view);
@@ -1527,7 +1583,8 @@ public class UiController {
     }
 
     private record McpServerPayload(Long id, String name, String url, boolean enabled,
-            List<McpServerHeaderPayload> headers, List<Long> exposedProjectIds, Set<String> disabledToolNames) {
+            List<McpServerHeaderPayload> headers, List<Long> exposedProjectIds, Set<String> disabledToolNames,
+            String authType) {
     }
 
     private record McpServerHeaderPayload(String name, String value) {

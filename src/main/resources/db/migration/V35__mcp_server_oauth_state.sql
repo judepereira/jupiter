@@ -1,0 +1,4 @@
+ALTER TABLE mcp_servers ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'HEADERS';
+ALTER TABLE mcp_servers ADD COLUMN oauth_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_servers ADD COLUMN oauth_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_servers ADD COLUMN oauth_state_json TEXT NULL;

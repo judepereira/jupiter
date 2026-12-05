@@ -1,0 +1,14 @@
+<section class="settings-section" data-mcp-oauth-issuer-picker>
+    <h2>Choose an authorization server</h2>
+    <p>Select the issuer advertised by this MCP server to continue connecting.</p>
+    <form method="post" data-mcp-oauth-issuer-form th:action="@{/ui/settings/mcp/oauth/{id}/connect(id=${serverId})}">
+        <label class="project-form-field" for="mcp-oauth-issuer">
+            <span>Authorization server</span>
+            <select class="form-select" id="mcp-oauth-issuer" name="issuer" required data-mcp-oauth-issuer>
+                <option value="" disabled selected>Select an issuer</option>
+                <option th:each="issuer : ${issuerChoices}" th:value="${issuer}" th:text="${issuer}"></option>
+            </select>
+        </label>
+        <button class="btn btn-primary" type="submit" data-mcp-oauth-continue>Continue</button>
+    </form>
+</section>

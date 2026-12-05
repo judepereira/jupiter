@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 import lombok.extern.log4j.Log4j2;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
@@ -33,29 +34,24 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         this.templateResolver = new McpTemplateResolver(System::getenv, runtimeEnvironment::get);
     }
     private final Map<Long, ProjectRuntime> runtimes = new ConcurrentHashMap<>();
+    private final Map<Long, Object> projectLocks = new ConcurrentHashMap<>();
     private final Map<Long, String> projectToolFingerprints = new ConcurrentHashMap<>();
-    private final Set<Long> reloadingProjects = ConcurrentHashMap.newKeySet();
 
-    public synchronized void reloadProject(long projectId) {
-        List<McpServerView> servers = appStateService.loadEnabledMcpServersForProject(projectId);
-        ProjectRuntime runtime = runtimes.computeIfAbsent(projectId, ProjectRuntime::new);
-        reloadingProjects.add(projectId);
-        try {
+    public void reloadProject(long projectId) {
+        synchronized (projectLocks.computeIfAbsent(projectId, ignored -> new Object())) {
+            List<McpServerView> servers = appStateService.loadEnabledMcpServersForProject(projectId);
+            ProjectRuntime runtime = runtimes.computeIfAbsent(projectId, ProjectRuntime::new);
             runtime.reload(servers);
-        } finally {
-            reloadingProjects.remove(projectId);
-        }
-
-        applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpRuntimeChanged(projectId));
-
-        String fingerprint = runtime.toolFingerprint();
-        String previousFingerprint = projectToolFingerprints.put(projectId, fingerprint);
-        if (previousFingerprint != null && !previousFingerprint.equals(fingerprint)) {
-            applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpToolsChanged(projectId));
+            applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpRuntimeChanged(projectId));
+            String fingerprint = runtime.toolFingerprint();
+            String previousFingerprint = projectToolFingerprints.put(projectId, fingerprint);
+            if (previousFingerprint != null && !previousFingerprint.equals(fingerprint)) {
+                applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpToolsChanged(projectId));
+            }
         }
     }
 
-    public synchronized void reloadVisibleProjects() {
+    public void reloadVisibleProjects() {
         for (var project : appStateService.loadViewData().projects()) {
             if (project == null) {
                 continue;
@@ -64,16 +60,20 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         }
     }
 
-    public synchronized void initializeVisibleProjects() {
+    public void initializeVisibleProjects() {
         reloadVisibleProjects();
     }
 
-    public synchronized McpProjectToolSnapshot snapshot(long projectId) {
-        ProjectRuntime runtime = runtimes.get(projectId);
-        if (runtime == null) {
-            return new McpProjectToolSnapshot(projectId, List.of(), Map.of());
+    public McpProjectToolSnapshot snapshot(long projectId) {
+        synchronized (projectLocks.computeIfAbsent(projectId, ignored -> new Object())) {
+            ProjectRuntime runtime = runtimes.get(projectId);
+            List<McpServerView> enabledServers = appStateService.loadEnabledMcpServersForProject(projectId);
+            if (runtime == null || enabledServers.isEmpty()) {
+                return new McpProjectToolSnapshot(projectId, List.of(), Map.of());
+            }
+            Set<Long> allowedServerIds = enabledServers.stream().map(McpServerView::id).collect(Collectors.toSet());
+            return runtime.snapshot(allowedServerIds);
         }
-        return runtime.snapshot();
     }
 
     public record DiscoveredServer(long serverId, String serverName, McpRuntimeEvents.ConnectionStatus status,
@@ -83,7 +83,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
     public record DiscoveredTool(String name, String description, boolean disabled) {
     }
 
-    public synchronized List<DiscoveredServer> discoveredServers() {
+    public List<DiscoveredServer> discoveredServers() {
         Map<Long, List<DiscoveredServer>> byServer = new TreeMap<>();
         for (ProjectRuntime runtime : runtimes.values()) {
             for (var server : runtime.discoveredServers()) {
@@ -116,7 +116,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         };
     }
 
-    public synchronized Map<Long, McpRuntimeEvents.ConnectionStatus> connectionStatuses(long projectId) {
+    public Map<Long, McpRuntimeEvents.ConnectionStatus> connectionStatuses(long projectId) {
         ProjectRuntime runtime = runtimes.get(projectId);
         if (runtime == null) {
             return Map.of();
@@ -124,72 +124,70 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         return runtime.connectionStatuses();
     }
 
-    public synchronized void closeProject(long projectId) {
-        ProjectRuntime runtime = runtimes.remove(projectId);
-        projectToolFingerprints.remove(projectId);
-        reloadingProjects.remove(projectId);
-        if (runtime != null) {
-            runtime.close();
-        }
-    }
-
-    @Override
-    public void onStatusChanged(long serverId, McpRuntimeEvents.ConnectionStatus status, String message) {
-        ProjectRuntime runtime = findRuntime(serverId);
-        if (runtime == null) {
-            return;
-        }
-        applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpServerStatusChanged(runtime.projectId(),
-                serverId, runtime.serverName(serverId), status, message));
-    }
-
-    @Override
-    public void onToolsChanged(long serverId) {
-        ProjectRuntime runtime = findRuntime(serverId);
-        if (runtime == null || reloadingProjects.contains(runtime.projectId())) {
-            return;
-        }
-        applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpToolsChanged(runtime.projectId()));
-    }
-
-    private ProjectRuntime findRuntime(long serverId) {
-        for (ProjectRuntime runtime : runtimes.values()) {
-            if (runtime.containsServer(serverId)) {
-                return runtime;
+    public void closeProject(long projectId) {
+        synchronized (projectLocks.computeIfAbsent(projectId, ignored -> new Object())) {
+            ProjectRuntime runtime = runtimes.remove(projectId);
+            projectToolFingerprints.remove(projectId);
+            if (runtime != null) {
+                runtime.close();
             }
         }
-        return null;
+    }
+
+    @Override
+    public void onStatusChanged(long projectId, long serverId, McpRuntimeEvents.ConnectionStatus status,
+            String message) {
+        ProjectRuntime runtime = runtimes.get(projectId);
+        if (runtime == null || !runtime.containsServer(serverId)) {
+            return;
+        }
+        applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpServerStatusChanged(projectId, serverId,
+                runtime.serverName(serverId), status, message));
+    }
+
+    @Override
+    public void onToolsChanged(long projectId, long serverId) {
+        ProjectRuntime runtime = runtimes.get(projectId);
+        if (runtime != null && runtime.containsServer(serverId)) {
+            applicationEventPublisher.publishEvent(new McpRuntimeEvents.ProjectMcpToolsChanged(projectId));
+        }
+    }
+
+    @Override
+    public boolean isToolAvailable(long projectId, long serverId, String toolName) {
+        return appStateService.loadEnabledMcpServersForProject(projectId).stream()
+                .filter(server -> server.id() == serverId)
+                .anyMatch(server -> !server.disabledToolNames().contains(toolName));
     }
 
     private final class ProjectRuntime {
         private final long projectId;
-        private final Map<Long, McpProjectMcpServerRuntime> byServerId = new LinkedHashMap<>();
+        private final Map<Long, McpProjectMcpServerRuntime> byServerId = new ConcurrentHashMap<>();
 
         private ProjectRuntime(long projectId) {
             this.projectId = projectId;
         }
 
         private void reload(List<McpServerView> servers) {
+            Map<Long, McpProjectMcpServerRuntime> previous = new LinkedHashMap<>(byServerId);
             Map<Long, McpProjectMcpServerRuntime> next = new LinkedHashMap<>();
             Map<String, String> env = appStateService.loadProjectEnvironmentVariables(projectId);
+            byServerId.clear();
             for (McpServerView server : servers) {
-                McpProjectMcpServerRuntime runtime = byServerId.get(server.id());
+                McpProjectMcpServerRuntime runtime = previous.remove(server.id());
                 if (runtime == null) {
-                    runtime = McpProjectMcpServerRuntime.connect(server, env, templateResolver, clientFactory,
-                            McpProjectMcpServerRuntimeManager.this);
+                    runtime = McpProjectMcpServerRuntime.connect(projectId, server, env, templateResolver,
+                            clientFactory, McpProjectMcpServerRuntimeManager.this);
                 } else {
                     runtime.updateConfiguration(server, env);
                     runtime.reconnect();
                 }
                 next.put(server.id(), runtime);
+                byServerId.put(server.id(), runtime);
             }
-            for (Map.Entry<Long, McpProjectMcpServerRuntime> entry : byServerId.entrySet()) {
-                if (!next.containsKey(entry.getKey())) {
-                    entry.getValue().close();
-                }
+            for (McpProjectMcpServerRuntime removed : previous.values()) {
+                removed.close();
             }
-            byServerId.clear();
-            byServerId.putAll(next);
         }
 
         private List<DiscoveredServer> discoveredServers() {
@@ -214,10 +212,13 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
             return projectId;
         }
 
-        private McpProjectToolSnapshot snapshot() {
+        private McpProjectToolSnapshot snapshot(Set<Long> allowedServerIds) {
             List<ToolDefinition> definitions = new ArrayList<>();
             Map<String, McpProjectToolExecutor> executors = new LinkedHashMap<>();
             for (McpProjectMcpServerRuntime runtime : byServerId.values()) {
+                if (!allowedServerIds.contains(runtime.serverId())) {
+                    continue;
+                }
                 McpProjectToolSnapshot snapshot = runtime.snapshot(projectId);
                 for (ToolDefinition definition : snapshot.toolDefinitions()) {
                     if (executors.putIfAbsent(definition.getName(),
@@ -231,7 +232,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         }
 
         private String toolFingerprint() {
-            return snapshot().toolDefinitions().stream().map(ToolDefinition::getName).sorted()
+            return snapshot(byServerId.keySet()).toolDefinitions().stream().map(ToolDefinition::getName).sorted()
                     .reduce((left, right) -> left + "\u0000" + right).orElse("");
         }
 
