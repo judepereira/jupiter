@@ -54,7 +54,10 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.ui.ConcurrentModel;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 public class UiControllerSettingsTests {
@@ -336,8 +339,19 @@ public class UiControllerSettingsTests {
                 ]}
                 """.formatted(alphaId, betaId);
 
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setScheme("http");
+        request.setServerName("localhost");
+        request.setServerPort(8080);
+        request.addHeader("Origin", "http://localhost:8080");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
         ConcurrentModel model = new ConcurrentModel();
-        String view = context.controller().applyMcpSettings(payload, model);
+        String view;
+        try {
+            view = context.controller().applyMcpSettings(payload, model);
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
 
         assertThat(view).isEqualTo("fragments/projects :: modalClose");
         McpServerView saved = context.appStateService().listMcpServers().getFirst();

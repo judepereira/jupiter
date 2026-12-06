@@ -32,12 +32,14 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.log4j.Log4j2;
+import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @Log4j2
-@org.springframework.stereotype.Service
-@lombok.RequiredArgsConstructor
+@Service
+@RequiredArgsConstructor
 public class ChatStreamRuntime {
     private static final ObjectMapper SseJson = new ObjectMapper();
     private final CodingAgentHarness harness;
