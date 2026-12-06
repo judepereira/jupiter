@@ -1,6 +1,7 @@
 package com.judepereira.jupiter.persistence;
 
 import com.judepereira.jupiter.security.TextEncryptor;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.DependsOn;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -35,7 +36,7 @@ public class EncryptedProjectStartupValidator {
         }
     }
 
-    @jakarta.annotation.PostConstruct
+    @PostConstruct
     void validateAtStartup() {
         validateOrThrowKeyMismatch();
     }
