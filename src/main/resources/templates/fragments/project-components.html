@@ -208,6 +208,23 @@
                 Remove Server
             </button>
         </div>
+        <label class="project-form-field">
+            <span>Authentication</span>
+            <select class="form-select" data-mcp-server-auth-type>
+                <option
+                    value="HEADERS"
+                    th:selected="${server == null or server.authType == null or server.authType.name() == 'HEADERS'}"
+                >
+                    Headers
+                </option>
+                <option
+                    value="OAUTH"
+                    th:selected="${server != null and server.authType != null and server.authType.name() == 'OAUTH'}"
+                >
+                    OAuth 2.0
+                </option>
+            </select>
+        </label>
         <label class="project-form-field"
             ><span>URL</span>
             <input
@@ -229,6 +246,32 @@
                     th:selected="${server != null and server.exposedProjectIds != null and server.exposedProjectIds.contains(project.id)}"
                 ></option>
             </select>
+        </div>
+        <div
+            th:if="${server != null and server.authType != null and server.authType.name() == 'OAUTH'}"
+            class="settings-mcp-tools-status"
+        >
+            <span
+                th:text="${mcpOAuthConnected != null and mcpOAuthConnected.get(server.id) ? 'OAuth connected' : 'OAuth not connected'}"
+            ></span>
+            <button
+                class="btn btn-outline-primary btn-sm"
+                type="button"
+                data-mcp-oauth-action="connect"
+                th:attr="data-mcp-oauth-url=@{/ui/settings/mcp/oauth/{id}/connect(id=${server.id})}"
+                th:text="${mcpOAuthConnected != null and mcpOAuthConnected.get(server.id) ? 'Reconnect' : 'Connect'}"
+            >
+                Connect
+            </button>
+            <button
+                class="btn btn-outline-danger btn-sm"
+                type="button"
+                data-mcp-oauth-action="disconnect"
+                th:attr="data-mcp-oauth-url=@{/ui/settings/mcp/oauth/{id}/disconnect(id=${server.id})}"
+                th:if="${mcpOAuthConnected != null and mcpOAuthConnected.get(server.id)}"
+            >
+                Disconnect
+            </button>
         </div>
         <details class="settings-mcp-tools">
             <summary>Tool access</summary>

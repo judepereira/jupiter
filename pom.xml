@@ -10,7 +10,7 @@
     </parent>
     <groupId>com.judepereira</groupId>
     <artifactId>jupiter</artifactId>
-    <version>2026.11.22.3</version>
+    <version>2026.12.02.2</version>
     <name>jupiter</name>
     <description>jupiter</description>
     <url/>
@@ -32,7 +32,7 @@
     </scm>
     <properties>
         <java.version>25</java.version>
-        <spotless.version>3.10.2</spotless.version>
+        <spotless.version>3.12.0</spotless.version>
         <eclipse-jdt.version>4.39</eclipse-jdt.version>
         <biome.version>2.5.1</biome.version>
         <langchain.version>1.24.0</langchain.version>
@@ -58,6 +58,14 @@
         <dependency>
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-oauth2-jose</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-oauth2-client</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.httpcomponents.client5</groupId>
+            <artifactId>httpclient5</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -87,7 +95,7 @@
         <dependency>
             <groupId>org.xerial</groupId>
             <artifactId>sqlite-jdbc</artifactId>
-            <version>3.49.1.0</version>
+            <version>3.54.1.0</version>
         </dependency>
         <dependency>
             <groupId>org.jetbrains.pty4j</groupId>

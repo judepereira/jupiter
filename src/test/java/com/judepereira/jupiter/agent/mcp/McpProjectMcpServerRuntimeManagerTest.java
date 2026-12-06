@@ -32,7 +32,8 @@ class McpProjectMcpServerRuntimeManagerTest {
         when(appStateService.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(new Persistence.McpServerView(10L,
                 "bad server", "http://127.0.0.1:1", true, List.of(), List.of(), Set.of())));
         when(appStateService.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
-        when(factory.create(anyString(), anyString(), anyMap(), any())).thenThrow(new IllegalStateException("boom"));
+        when(factory.create(anyLong(), anyLong(), anyString(), anyString(), anyMap(), anyBoolean(), any()))
+                .thenThrow(new IllegalStateException("boom"));
 
         McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(appStateService, publisher,
                 factory, new RuntimeEnvironment(Map.of()));
@@ -65,7 +66,8 @@ class McpProjectMcpServerRuntimeManagerTest {
         when(appStateService.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
 
         McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(appStateService, publisher,
-                (clientKey, url, headers, listener) -> firstClient, new RuntimeEnvironment(Map.of()));
+                (projectId, serverId, clientKey, url, headers, oauth, listener) -> firstClient,
+                new RuntimeEnvironment(Map.of()));
         manager.reloadProject(1L);
         McpProjectToolSnapshot firstSnapshot = manager.snapshot(1L);
         assertEquals(1, firstSnapshot.toolDefinitions().size());
@@ -77,7 +79,7 @@ class McpProjectMcpServerRuntimeManagerTest {
                 new Persistence.McpServerView(10L, "first", "http://one", true, List.of(), List.of(), Set.of()),
                 new Persistence.McpServerView(11L, "second", "http://two", true, List.of(), List.of(), Set.of())));
         McpProjectMcpServerRuntimeManager managerWithSecond = new McpProjectMcpServerRuntimeManager(appStateService,
-                publisher, (clientKey, url, headers, listener) -> {
+                publisher, (projectId, serverId, clientKey, url, headers, oauth, listener) -> {
                     if ("first".equals(clientKey)) {
                         return firstClient;
                     }
@@ -100,7 +102,8 @@ class McpProjectMcpServerRuntimeManagerTest {
         when(state.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
         when(state.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(server(10L, "server", Set.of("raw tool"))));
         McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
-                (key, url, headers, listener) -> client, new RuntimeEnvironment(Map.of()));
+                (projectId, serverId, clientKey, url, headers, oauth, listener) -> client,
+                new RuntimeEnvironment(Map.of()));
 
         manager.reloadProject(1L);
         assertEquals(List.of("mcp__server__other"), names(manager.snapshot(1L)));
@@ -128,8 +131,8 @@ class McpProjectMcpServerRuntimeManagerTest {
         doNothing().when(second).close();
         when(state.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(server(10L, "server", Set.of())));
         when(state.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
-        McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
-                (key, url, headers, listener) -> "http://one".equals(url) ? first : second,
+        McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher, (projectId,
+                serverId, clientKey, url, headers, oauth, listener) -> "http://one".equals(url) ? first : second,
                 new RuntimeEnvironment(Map.of()));
         manager.reloadProject(1L);
         McpProjectToolExecutor stale = manager.snapshot(1L).executors().get("mcp__server__raw");
@@ -156,7 +159,7 @@ class McpProjectMcpServerRuntimeManagerTest {
         when(state.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
         McpClientListener[] listener = new McpClientListener[1];
         McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
-                (key, url, headers, createdListener) -> {
+                (projectId, serverId, key, url, headers, oauth, createdListener) -> {
                     listener[0] = createdListener;
                     return client;
                 }, new RuntimeEnvironment(Map.of()));
@@ -184,7 +187,8 @@ class McpProjectMcpServerRuntimeManagerTest {
         when(state.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
         when(state.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(server(10L, "server", Set.of())));
         McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
-                (key, url, headers, listener) -> client, new RuntimeEnvironment(Map.of()));
+                (projectId, serverId, clientKey, url, headers, oauth, listener) -> client,
+                new RuntimeEnvironment(Map.of()));
         manager.reloadProject(1L);
         McpProjectToolExecutor stale = manager.snapshot(1L).executors().get("mcp__server__raw");
 
@@ -214,8 +218,8 @@ class McpProjectMcpServerRuntimeManagerTest {
         when(second.listTools()).thenReturn(tools("one", "two"));
         doNothing().when(first).close();
         doNothing().when(second).close();
-        McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
-                (key, url, headers, listener) -> "http://one".equals(url) ? first : second,
+        McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher, (projectId,
+                serverId, clientKey, url, headers, oauth, listener) -> "http://one".equals(url) ? first : second,
                 new RuntimeEnvironment(Map.of()));
         when(state.loadEnabledMcpServersForProject(1L))
                 .thenReturn(List.of(server(10L, "server", Set.of("one"), "http://one")));
@@ -230,6 +234,28 @@ class McpProjectMcpServerRuntimeManagerTest {
         assertTrue(discovered.stream().noneMatch(McpProjectMcpServerRuntimeManager.DiscoveredTool::disabled));
         assertEquals(List.of("mcp__server__two"), names(manager.snapshot(1L)));
         assertEquals(List.of("mcp__server__one"), names(manager.snapshot(2L)));
+    }
+
+    @Test
+    void failed_reload_retains_new_runtime_for_later_cleanup() throws Exception {
+        AppStateService state = mock(AppStateService.class);
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        McpClient client = mock(McpClient.class);
+        when(client.listTools()).thenReturn(tools("same", "same"));
+        doNothing().when(client).close();
+        when(state.loadEnabledMcpServersForProject(1L)).thenReturn(List.of(server(10L, "server", Set.of())));
+        when(state.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());
+        McpProjectMcpServerRuntimeManager manager = new McpProjectMcpServerRuntimeManager(state, publisher,
+                (projectId, serverId, clientKey, url, headers, oauth, listener) -> client,
+                new RuntimeEnvironment(Map.of()));
+
+        assertThrows(McpToolCollisionException.class, () -> manager.reloadProject(1L));
+
+        assertEquals(Map.of(10L, McpRuntimeEvents.ConnectionStatus.FAILED), manager.connectionStatuses(1L));
+        assertEquals(1, manager.discoveredServers().size());
+        manager.closeProject(1L);
+        verify(client).close();
+        assertTrue(manager.connectionStatuses(1L).isEmpty());
     }
 
     private static List<ToolSpecification> tools(String... names) {
@@ -260,7 +286,7 @@ class McpProjectMcpServerRuntimeManagerTest {
                 ToolSpecification.builder().name("same").description("two")
                         .parameters(JsonObjectSchema.builder().build()).build()));
         doNothing().when(client).close();
-        McpClientFactory factory = (clientKey, url, headers, listener) -> client;
+        McpClientFactory factory = (projectId, serverId, clientKey, url, headers, oauth, listener) -> client;
         when(appStateService.loadEnabledMcpServersForProject(1L)).thenReturn(List
                 .of(new Persistence.McpServerView(10L, "server", "http://one", true, List.of(), List.of(), Set.of())));
         when(appStateService.loadProjectEnvironmentVariables(1L)).thenReturn(Map.of());

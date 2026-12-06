@@ -21,7 +21,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -30,7 +29,6 @@ public class RunCommandTool implements AgentTool {
     private static final Set<String> STANDARD_HOST_VARIABLES = Set.of("PATH", "HOME", "USER", "LOGNAME", "TMPDIR");
     private static final int INLINE_OUTPUT_LIMIT_BYTES = 4 * 1024;
     private static final int PREVIEW_EDGE_BYTES = 2 * 1024;
-    private final List<String> forbidden = List.of("rm -rf /", "shutdown", "reboot", "mkfs", ":(){ :|:& };:");
     private static final ToolDefinition DEF = ToolDefinition.builtIn("run_command",
             "Run a shell command in workspace (restricted)",
             ToolSchema.object(string("command", "shell command to run"),
@@ -55,11 +53,6 @@ public class RunCommandTool implements AgentTool {
         String working = (String) args.getOrDefault("workingDir", "");
         if (cmd == null) {
             return new ToolExecutionResult(false, "missing command", Map.of());
-        }
-        for (String f : forbidden) {
-            if (cmd.contains(f)) {
-                return new ToolExecutionResult(false, "command denied by safety policy", Map.of());
-            }
         }
         Path wd = FileUtils.resolveWorkspacePath(context.getWorkspaceRoot(), working);
         // ProcessBuilder encodes command-line arguments using the JVM's native

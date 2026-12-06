@@ -638,13 +638,75 @@ public class AppStateRepository {
                         .addValue("createdAt", Timestamp.from(now)));
     }
 
-    void updateMcpServer(long mcpServerId, String name, String url, boolean enabled, String headersJson) {
-        jdbc.update(
-                "UPDATE mcp_servers SET name = :name, url = :url, enabled = :enabled, headers_json = :headersJson WHERE id = :mcpServerId",
-                new MapSqlParameterSource().addValue("mcpServerId", mcpServerId)
-                        .addValue("name", enc("mcp_servers", "name", name))
-                        .addValue("url", enc("mcp_servers", "url", url)).addValue("enabled", enabled)
-                        .addValue("headersJson", enc("mcp_servers", "headers_json", headersJson)));
+    void updateMcpServer(long mcpServerId, String name, String url, boolean enabled, String headersJson,
+            boolean urlChanged) {
+        jdbc.update("""
+                UPDATE mcp_servers
+                SET name = :name, url = :url, enabled = :enabled, headers_json = :headersJson,
+                    oauth_generation = oauth_generation + CASE WHEN :urlChanged THEN 1 ELSE 0 END,
+                    oauth_revision = oauth_revision + CASE WHEN :urlChanged THEN 1 ELSE 0 END,
+                    oauth_state_json = CASE WHEN :urlChanged THEN NULL ELSE oauth_state_json END
+                WHERE id = :mcpServerId
+                """, new MapSqlParameterSource().addValue("mcpServerId", mcpServerId)
+                .addValue("name", enc("mcp_servers", "name", name)).addValue("url", enc("mcp_servers", "url", url))
+                .addValue("enabled", enabled).addValue("headersJson", enc("mcp_servers", "headers_json", headersJson))
+                .addValue("urlChanged", urlChanged));
+    }
+
+    void updateMcpServerCatalog(long mcpServerId, String name, String url, boolean enabled, String headersJson,
+            Persistence.McpAuthType authType, boolean invalidateOAuth) {
+        jdbc.update("""
+                UPDATE mcp_servers SET name = :name, url = :url, enabled = :enabled, headers_json = :headers,
+                    auth_type = :authType,
+                    oauth_generation = oauth_generation + CASE WHEN :invalidate THEN 1 ELSE 0 END,
+                    oauth_revision = oauth_revision + CASE WHEN :invalidate THEN 1 ELSE 0 END,
+                    oauth_state_json = CASE WHEN :invalidate THEN NULL ELSE oauth_state_json END
+                WHERE id = :id
+                """, new MapSqlParameterSource().addValue("id", mcpServerId)
+                .addValue("name", enc("mcp_servers", "name", name)).addValue("url", enc("mcp_servers", "url", url))
+                .addValue("enabled", enabled).addValue("headers", enc("mcp_servers", "headers_json", headersJson))
+                .addValue("authType", authType.name()).addValue("invalidate", invalidateOAuth));
+    }
+
+    void updateMcpServerAuthType(long mcpServerId, Persistence.McpAuthType authType) {
+        jdbc.update("""
+                UPDATE mcp_servers
+                SET auth_type = :authType,
+                    oauth_generation = oauth_generation + CASE WHEN auth_type <> :authType THEN 1 ELSE 0 END,
+                    oauth_revision = oauth_revision + CASE WHEN auth_type <> :authType THEN 1 ELSE 0 END,
+                    oauth_state_json = CASE WHEN auth_type <> :authType THEN NULL ELSE oauth_state_json END
+                WHERE id = :mcpServerId
+                """,
+                new MapSqlParameterSource().addValue("mcpServerId", mcpServerId).addValue("authType", authType.name()));
+    }
+
+    Optional<McpOAuthRow> findMcpOAuth(long mcpServerId) {
+        return queryOne(
+                "SELECT id, url, auth_type, oauth_generation, oauth_revision, oauth_state_json FROM mcp_servers WHERE id = :id",
+                new MapSqlParameterSource("id", mcpServerId),
+                (rs, row) -> new McpOAuthRow(rs.getLong("id"), dec("mcp_servers", "url", rs.getString("url")),
+                        rs.getString("auth_type"), rs.getLong("oauth_generation"), rs.getLong("oauth_revision"),
+                        dec("mcp_servers", "oauth_state_json", rs.getString("oauth_state_json"))));
+    }
+
+    boolean saveMcpOAuth(long id, long generation, long revision, String stateJson) {
+        String encryptedState = enc("mcp_servers", "oauth_state_json", stateJson);
+        return jdbc.update("""
+                UPDATE mcp_servers SET oauth_state_json = :state, oauth_revision = oauth_revision + 1
+                WHERE id = :id AND auth_type = 'OAUTH' AND oauth_generation = :generation AND oauth_revision = :revision
+                """, new MapSqlParameterSource().addValue("id", id).addValue("generation", generation)
+                .addValue("revision", revision).addValue("state", encryptedState)) == 1;
+    }
+
+    boolean disconnectMcpOAuth(long id, long generation, long revision, String stateJson) {
+        return jdbc.update("""
+                UPDATE mcp_servers SET oauth_generation = oauth_generation + 1,
+                    oauth_revision = oauth_revision + 1, oauth_state_json = :state
+                WHERE id = :id AND auth_type = 'OAUTH' AND oauth_generation = :generation AND oauth_revision = :revision
+                """,
+                new MapSqlParameterSource().addValue("id", id).addValue("generation", generation)
+                        .addValue("revision", revision).addValue("state",
+                                stateJson == null ? null : enc("mcp_servers", "oauth_state_json", stateJson))) == 1;
     }
 
     void updateMcpServerDisabledTools(long mcpServerId, String disabledToolsJson) {
@@ -654,6 +716,9 @@ public class AppStateRepository {
     }
 
     void deleteMcpServer(long mcpServerId) {
+        jdbc.update(
+                "UPDATE mcp_servers SET oauth_generation = oauth_generation + 1, oauth_revision = oauth_revision + 1 WHERE id = :mcpServerId",
+                new MapSqlParameterSource("mcpServerId", mcpServerId));
         jdbc.update("DELETE FROM project_mcp_servers WHERE mcp_server_id = :mcpServerId",
                 new MapSqlParameterSource("mcpServerId", mcpServerId));
         jdbc.update("DELETE FROM mcp_servers WHERE id = :mcpServerId",
@@ -722,8 +787,8 @@ public class AppStateRepository {
             return null;
         });
         return rows.stream()
-                .map(row -> new McpServerRow(row.id(), row.name(), row.url(), row.enabled(), row.headersJson(),
-                        row.disabledToolsJson(), row.createdAt(),
+                .map(row -> new McpServerRow(row.id(), row.name(), row.url(), row.enabled(), row.authType(),
+                        row.headersJson(), row.disabledToolsJson(), row.createdAt(),
                         List.copyOf(projectIdsByMcpServerId.getOrDefault(row.id(), List.of()))))
                 .toList();
     }
@@ -1615,6 +1680,7 @@ public class AppStateRepository {
     private McpServerRow mapMcpServer(ResultSet rs, int rowNum) throws SQLException {
         return new McpServerRow(rs.getLong("id"), dec("mcp_servers", "name", rs.getString("name")),
                 dec("mcp_servers", "url", rs.getString("url")), rs.getBoolean("enabled"),
+                Persistence.McpAuthType.valueOf(rs.getString("auth_type")),
                 dec("mcp_servers", "headers_json", rs.getString("headers_json")),
                 dec("mcp_servers", "disabled_tools_json", rs.getString("disabled_tools_json")),
                 timestampToInstant(rs.getTimestamp("created_at")), List.of());
@@ -1706,8 +1772,10 @@ public class AppStateRepository {
             Instant createdAt, Instant lastOpenedAt, String workspaceInitCommands, String environmentVariables,
             String commandEnvironmentAllowlist) {
     }
-    record McpServerRow(long id, String name, String url, boolean enabled, String headersJson, String disabledToolsJson,
-            Instant createdAt, List<Long> exposedProjectIds) {
+    record McpServerRow(long id, String name, String url, boolean enabled, Persistence.McpAuthType authType,
+            String headersJson, String disabledToolsJson, Instant createdAt, List<Long> exposedProjectIds) {
+    }
+    record McpOAuthRow(long id, String url, String authType, long generation, long revision, String stateJson) {
     }
     record WorkspaceRow(long id, long projectId, String name, String normalizedPath, long position, Instant createdAt,
             Instant lastOpenedAt, boolean unread, boolean inProgress) {
