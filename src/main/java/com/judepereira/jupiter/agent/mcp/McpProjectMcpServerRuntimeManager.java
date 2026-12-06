@@ -271,7 +271,7 @@ public class McpProjectMcpServerRuntimeManager implements McpProjectMcpServerRun
         private void close() {
             Throwable failure = null;
             try {
-                for (McpProjectMcpServerRuntime runtime : byServerId.values()) {
+                for (McpProjectMcpServerRuntime runtime : byServerId.values()) { // NOPMD - Teardown closes them.
                     try {
                         runtime.close();
                     } catch (RuntimeException | Error closeFailure) {

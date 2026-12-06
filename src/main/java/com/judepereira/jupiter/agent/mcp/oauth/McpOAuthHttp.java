@@ -13,7 +13,6 @@ import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
-import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
@@ -30,12 +29,12 @@ public class McpOAuthHttp implements AutoCloseable {
     private final ClientHttpRequestFactory requestFactory;
 
     public McpOAuthHttp() {
-        PoolingHttpClientConnectionManager connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
+        var connectionManager = PoolingHttpClientConnectionManagerBuilder.create() // NOPMD - The client owns the pool.
                 .setDnsResolver(new PublicDnsResolver())
                 .setDefaultConnectionConfig(ConnectionConfig.custom().setConnectTimeout(Timeout.of(REQUEST_TIMEOUT))
                         .setSocketTimeout(Timeout.of(REQUEST_TIMEOUT)).build())
                 .setMaxConnTotal(MAX_CONNECTIONS).setMaxConnPerRoute(MAX_CONNECTIONS).build();
-        CloseableHttpClient builtClient = null;
+        CloseableHttpClient builtClient = null; // NOPMD - The component closes the client at shutdown.
         try {
             builtClient = HttpClients.custom().setConnectionManager(connectionManager)
                     .setDefaultRequestConfig(
@@ -54,7 +53,7 @@ public class McpOAuthHttp implements AutoCloseable {
                     connectionManager.close();
                 }
             } catch (IOException | RuntimeException | Error closeFailure) {
-                if (closeFailure != failure) {
+                if (closeFailure != failure) { // NOPMD - Identity prevents self-suppression.
                     failure.addSuppressed(closeFailure);
                 }
             }
