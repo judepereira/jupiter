@@ -33,11 +33,7 @@ import org.springframework.security.oauth2.client.endpoint.RestClientAuthorizati
 import org.springframework.security.oauth2.client.endpoint.RestClientRefreshTokenTokenResponseClient;
 import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorHandler;
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
-import org.springframework.security.oauth2.core.AuthorizationGrantType;
-import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
-import org.springframework.security.oauth2.core.OAuth2AccessToken;
-import org.springframework.security.oauth2.core.OAuth2AuthorizationException;
-import org.springframework.security.oauth2.core.OAuth2RefreshToken;
+import org.springframework.security.oauth2.core.*;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AccessTokenResponse;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationExchange;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
@@ -93,7 +89,7 @@ public class McpOAuthService {
             } catch (RuntimeException exception) {
                 throw failure(McpOAuthException.Kind.DISCOVERY);
             }
-            Persistence.McpOAuthState registered = register(discovery, snapshot.url(), callback);
+            Persistence.McpOAuthState registered = register(discovery, callback);
             if (!persistence.saveMcpOAuth(serverId, snapshot.generation(), snapshot.revision(), registered)) {
                 throw failure(McpOAuthException.Kind.REGISTRATION);
             }
@@ -199,9 +195,7 @@ public class McpOAuthService {
         if (resource.resource() == null || resource.resource().isBlank()) {
             throw failure(McpOAuthException.Kind.DISCOVERY);
         }
-        URI advertisedResource = http.validate(URI.create(resource.resource()));
-        if (!endpoint.toString().equals(resource.resource()) || !sameResource(endpoint, advertisedResource)
-                || resource.authorizationServers() == null || resource.authorizationServers().isEmpty()) {
+        if (resource.authorizationServers() == null || resource.authorizationServers().isEmpty()) {
             throw failure(McpOAuthException.Kind.DISCOVERY);
         }
         List<String> issuers = resource.authorizationServers().stream().map(this::validateIssuer).distinct().toList();
@@ -212,16 +206,16 @@ public class McpOAuthService {
             if (!issuers.contains(selectedIssuer)) {
                 throw failure(McpOAuthException.Kind.ISSUER_SELECTION);
             }
-            return metadata(resourceMetadataUrl, selectedIssuer, resource);
+            return metadata(selectedIssuer, resource);
         }
         if (issuers.size() != 1) {
             throw new McpOAuthException(McpOAuthException.Kind.ISSUER_SELECTION, "Select an authorization server",
                     issuers);
         }
-        return metadata(resourceMetadataUrl, issuers.getFirst(), resource);
+        return metadata(issuers.getFirst(), resource);
     }
 
-    private Discovery metadata(String resourceMetadataUrl, String issuer, ResourceMetadata resource) {
+    private Discovery metadata(String issuer, ResourceMetadata resource) {
         issuer = validateIssuer(issuer);
         if (resource.resource() == null || resource.authorizationServers() == null
                 || !resource.authorizationServers().contains(issuer)) {
@@ -230,9 +224,8 @@ public class McpOAuthService {
         URI resourceUri = http.validate(URI.create(resource.resource()));
         AuthorizationMetadata auth = fetch(wellKnownAuthorization(URI.create(issuer)), AuthorizationMetadata.class);
         if (!issuer.equals(auth.issuer()) || auth.authorizationEndpoint() == null || auth.tokenEndpoint() == null
-                || auth.registrationEndpoint() == null || !auth.issuerParameterSupported()
-                || !contains(auth.codeChallengeMethods(), "S256") || !contains(auth.grantTypes(), "authorization_code")
-                || !contains(auth.responseTypes(), "code")
+                || auth.registrationEndpoint() == null || !contains(auth.codeChallengeMethods(), "S256")
+                || !contains(auth.grantTypes(), "authorization_code") || !contains(auth.responseTypes(), "code")
                 || auth.responseModes() != null && !contains(auth.responseModes(), "query")) {
             throw failure(McpOAuthException.Kind.DISCOVERY);
         }
@@ -242,9 +235,9 @@ public class McpOAuthService {
         return new Discovery(issuer, auth, resourceUri.toString(), resource.scopesSupported());
     }
 
-    private Persistence.McpOAuthState register(Discovery discovery, String serverUrl, URI callback) {
+    private Persistence.McpOAuthState register(Discovery discovery, URI callback) {
         Dcr response = post(discovery.metadata().registrationEndpoint(),
-                Map.of("client_name", "Jupiter MCP", "redirect_uris", List.of(callback.toString()),
+                Map.of("client_name", "Jupiter", "redirect_uris", List.of(callback.toString()),
                         "token_endpoint_auth_method", "none", "grant_types",
                         List.of("authorization_code", "refresh_token"), "response_types", List.of("code")),
                 Dcr.class);
@@ -474,10 +467,6 @@ public class McpOAuthService {
             throw failure(McpOAuthException.Kind.DISCOVERY);
         }
         return uri.toString();
-    }
-
-    private boolean sameResource(URI requested, URI advertised) {
-        return requested.normalize().equals(advertised.normalize());
     }
 
     private void validateEndpoint(String endpoint) {

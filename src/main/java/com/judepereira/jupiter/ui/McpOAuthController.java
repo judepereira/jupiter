@@ -17,6 +17,7 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import lombok.extern.log4j.Log4j2;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.server.ResponseStatusException;
 
+@Log4j2
 @Controller
 public class McpOAuthController {
     private static final String CALLBACK_PATH = "/ui/settings/mcp/oauth/callback";
@@ -56,10 +58,11 @@ public class McpOAuthController {
             response.sendRedirect(
                     oauth.begin(id, callback, createBinding(request.getSession(true)), issuer).toString());
             return null;
-        } catch (McpOAuthException exception) {
-            if (exception.kind() == McpOAuthException.Kind.ISSUER_SELECTION) {
+        } catch (McpOAuthException e) {
+            log.error("Failed to launch OAuth sign in!", e);
+            if (e.kind() == McpOAuthException.Kind.ISSUER_SELECTION) {
                 model.addAttribute("serverId", id);
-                model.addAttribute("issuerChoices", exception.issuerChoices());
+                model.addAttribute("issuerChoices", e.issuerChoices());
                 return "fragments/mcp-oauth-issuer-picker";
             }
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "OAuth connection could not be started.");
