@@ -63,8 +63,27 @@ public final class Persistence {
     public record McpServerHeader(String name, String value) {
     }
 
+    public enum McpAuthType {
+        HEADERS, OAUTH
+    }
+
+    public record McpOAuthState(String issuer, String authorizationEndpoint, String tokenEndpoint, String clientId,
+            String redirectUri, String resource, boolean issuerParameterSupported, List<String> scopes,
+            String accessToken, String refreshToken, Instant expiresAt) {
+    }
+
+    public record McpOAuthSnapshot(long id, String url, long generation, long revision, McpOAuthState state) {
+    }
+
     public record McpServerView(long id, String name, String url, boolean enabled, List<McpServerHeader> headers,
-            List<Long> exposedProjectIds, Set<String> disabledToolNames) {
+            List<Long> exposedProjectIds, Set<String> disabledToolNames, McpAuthType authType) {
+
+        // Compatibility with existing catalog construction sites while they migrate to
+        // the auth-aware view.
+        public McpServerView(long id, String name, String url, boolean enabled, List<McpServerHeader> headers,
+                List<Long> exposedProjectIds, Set<String> disabledToolNames) {
+            this(id, name, url, enabled, headers, exposedProjectIds, disabledToolNames, McpAuthType.HEADERS);
+        }
     }
 
     public record WorkspaceView(long id, String name, String path, boolean unread, RailStatus railStatus) {

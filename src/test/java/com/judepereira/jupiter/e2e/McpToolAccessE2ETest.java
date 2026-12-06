@@ -128,7 +128,7 @@ class McpToolAccessE2ETest extends E2ETestSupport {
             } catch (Exception exception) {
                 throw new IllegalStateException(exception);
             }
-            return (clientKey, url, headers, listener) -> client;
+            return (projectId, serverId, clientKey, url, headers, oauth, listener) -> client;
         }
 
         private static ToolSpecification tool(String name) {
