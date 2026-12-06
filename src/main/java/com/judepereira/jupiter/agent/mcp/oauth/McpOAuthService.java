@@ -320,11 +320,12 @@ public class McpOAuthService {
     }
 
     private void requireCallback(URI uri) {
-        if (uri == null || !uri.isAbsolute() || !"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
-                || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
-                || uri.getPort() < -1 || uri.getPort() == 0 || uri.getPort() > 65535) {
+        if (uri == null || !uri.isAbsolute()
+                || !("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null || uri.getPort() < -1 || uri.getPort() == 0 || uri.getPort() > 65535) {
             throw new McpOAuthException(McpOAuthException.Kind.CONFIGURATION,
-                    "A valid HTTPS OAuth callback is required");
+                    "A valid HTTP or HTTPS OAuth callback is required");
         }
     }
 

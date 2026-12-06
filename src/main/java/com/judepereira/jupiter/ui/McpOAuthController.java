@@ -3,7 +3,6 @@ package com.judepereira.jupiter.ui;
 import com.judepereira.jupiter.agent.mcp.McpProjectMcpServerRuntimeManager;
 import com.judepereira.jupiter.agent.mcp.oauth.McpOAuthException;
 import com.judepereira.jupiter.agent.mcp.oauth.McpOAuthService;
-import com.judepereira.jupiter.config.PublicRequestScheme;
 import com.judepereira.jupiter.config.RequestOrigin;
 import com.judepereira.jupiter.persistence.AppStateService;
 import com.judepereira.jupiter.persistence.Persistence.McpAuthType;
@@ -16,6 +15,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Controller;
@@ -127,7 +127,8 @@ public class McpOAuthController {
     }
 
     private URI callbackUri(HttpServletRequest request) {
-        if (!PublicRequestScheme.isHttps(request)) {
+        String scheme = request.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
         String host = request.getServerName();
@@ -141,7 +142,9 @@ public class McpOAuthController {
                 ? host.substring(1, host.length() - 1)
                 : host;
         try {
-            return new URI("https", null, normalizedHost, port == 443 ? -1 : port,
+            String normalizedScheme = scheme.toLowerCase(Locale.ROOT);
+            int defaultPort = "https".equals(normalizedScheme) ? 443 : 80;
+            return new URI(normalizedScheme, null, normalizedHost, port == defaultPort ? -1 : port,
                     (request.getContextPath() == null ? "" : request.getContextPath()) + CALLBACK_PATH, null, null);
         } catch (URISyntaxException exception) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);

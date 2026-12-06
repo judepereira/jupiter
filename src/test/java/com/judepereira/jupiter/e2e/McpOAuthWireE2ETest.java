@@ -101,10 +101,7 @@ class McpOAuthWireE2ETest extends E2ETestSupport {
                 tempDir.resolve("state.db"),
                 Map.of("test.mcp.oauth.port", Integer.toString(port), "jupiter.http-auth.username", "e2e-user",
                         "jupiter.http-auth.password", "e2e-password", "server.forward-headers-strategy", "native",
-                        "server.tomcat.remoteip.internal-proxies", "127\\.0\\.0\\.1",
-                        "server.tomcat.remoteip.protocol-header-https-value", "https",
-                        "server.tomcat.remoteip.host-header", "X-Forwarded-Host", "server.tomcat.remoteip.port-header",
-                        "X-Forwarded-Port"),
+                        "server.tomcat.remoteip.internal-proxies", "127\\.0\\.0\\.1"),
                 WireConfig.class)) {
             AppStateService state = app.context().getBean(AppStateService.class);
             long projectId = state.addOrReopenProject("OAuth MCP project", tempDir.toString()).id();
@@ -212,9 +209,44 @@ class McpOAuthWireE2ETest extends E2ETestSupport {
                         .isEqualTo("rotated-access");
                 assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().refreshToken())
                         .isEqualTo("rotated-refresh");
+                var httpServer = state.createMcpServer("HTTP Wire MCP", resource, true, List.of(), List.of());
+                state.updateMcpServerAuthType(httpServer.id(), McpAuthType.OAUTH);
+                URI httpConnectUri = URI
+                        .create(loopbackBaseUrl + "/ui/settings/mcp/oauth/" + httpServer.id() + "/connect");
+                String httpOrigin = "http://jupiter.example";
+                HttpResponse<String> httpConnectResponse = browser.send(
+                        HttpRequest.newBuilder(httpConnectUri)
+                                .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
+                                .header("Origin", httpOrigin).header("Sec-Fetch-Site", "same-origin")
+                                .header("X-Forwarded-Proto", "http").header("X-Forwarded-Host", "jupiter.example")
+                                .header("X-Forwarded-Port", "80").POST(HttpRequest.BodyPublishers.noBody()).build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(httpConnectResponse.statusCode()).isEqualTo(302);
+                String httpCallback = httpOrigin + "/ui/settings/mcp/oauth/callback";
+                URI httpAuthorization = URI.create(httpConnectResponse.headers().firstValue("Location").orElseThrow());
+                assertThat(parameter(httpAuthorization.getRawQuery(), "redirect_uri")).isEqualTo(httpCallback);
+                assertThat(new ObjectMapper().readTree(registration.get()).path("redirect_uris").get(0).asText())
+                        .isEqualTo(httpCallback);
+                String httpSessionCookie = httpConnectResponse.headers().firstValue("Set-Cookie").orElseThrow()
+                        .split(";", 2)[0];
+                assertThat(httpConnectResponse.headers().firstValue("Set-Cookie").orElseThrow())
+                        .doesNotContain("Secure");
+                String httpState = parameter(httpAuthorization.getRawQuery(), "state");
+                URI httpCallbackUri = URI.create(loopbackBaseUrl + "/ui/settings/mcp/oauth/callback?state="
+                        + URLEncoder.encode(httpState, StandardCharsets.UTF_8) + "&iss="
+                        + URLEncoder.encode(issuer, StandardCharsets.UTF_8) + "&code=http-wire-code");
+                HttpResponse<String> httpCallbackResponse = browser.send(HttpRequest.newBuilder(httpCallbackUri)
+                        .header("Authorization", basicCredentials("e2e-user", "e2e-password"))
+                        .header("Cookie", httpSessionCookie).header("X-Forwarded-Proto", "http")
+                        .header("X-Forwarded-Host", "jupiter.example").header("X-Forwarded-Port", "80").GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(httpCallbackResponse.statusCode()).isEqualTo(302);
+                assertThat(httpCallbackResponse.headers().firstValue("Location").orElseThrow())
+                        .contains("settings=mcp&oauth=connected");
+                assertThat(parameter(tokenRequest.get(), "redirect_uri")).isEqualTo(httpCallback);
                 manager.closeProject(projectId);
                 assertThat(state.loadEnabledMcpServersForProject(projectId)).extracting("id").contains(server.id());
-                assertThat(registrations.get()).isEqualTo(1);
+                assertThat(registrations.get()).isEqualTo(2);
                 assertThat(state.getMcpOAuth(server.id()).orElseThrow().state().clientId()).isEqualTo("wire-client");
                 Assertions
                         .assertThatThrownBy(
