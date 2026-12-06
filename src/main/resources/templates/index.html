@@ -3,11 +3,11 @@
     <head>
         <meta charset="utf-8">
         <title>Jupiter</title>
-        <script src="/webjars/htmx.org/4.0.1/dist/htmx.min.js"></script>
-        <link href="/webjars/bootstrap/5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-        <link href="/webjars/bootstrap-icons/1.13.2/font/bootstrap-icons.css" rel="stylesheet">
-        <link rel="stylesheet" href="/webjars/xterm/5.3.0/css/xterm.css">
-        <link rel="stylesheet" href="/webjars/codemirror/5.65.16/lib/codemirror.css">
+        <script th:src="@{/webjars/htmx.org/dist/htmx.min.js}"></script>
+        <link rel="stylesheet" th:href="@{/webjars/bootstrap/dist/css/bootstrap.min.css}">
+        <link rel="stylesheet" th:href="@{/webjars/bootstrap-icons/font/bootstrap-icons.css}">
+        <link rel="stylesheet" th:href="@{/webjars/xterm/css/xterm.css}">
+        <link rel="stylesheet" th:href="@{/webjars/codemirror/lib/codemirror.css}">
         <link rel="stylesheet" th:href="@{/css/diff-viewer.css}">
         <link rel="stylesheet" th:href="@{/css/tokens.css}">
         <link rel="stylesheet" th:href="@{/css/base.css}">
@@ -132,14 +132,14 @@
         </div>
         <div id="modal-root"></div>
 
-        <script src="/webjars/bootstrap/5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-        <script src="/webjars/chart.js/4.6.1/dist/chart.umd.min.js"></script>
-        <script src="/webjars/dompurify/3.4.18/dist/purify.min.js"></script>
-        <script src="/webjars/marked/18.0.5/lib/marked.umd.js"></script>
-        <script src="/webjars/xterm/5.3.0/lib/xterm.js"></script>
-        <script src="/webjars/xterm-addon-fit/0.8.0/lib/xterm-addon-fit.js"></script>
-        <script src="/webjars/codemirror/5.65.16/lib/codemirror.js"></script>
-        <script src="/webjars/codemirror/5.65.16/mode/diff/diff.js"></script>
+        <script th:src="@{/webjars/bootstrap/dist/js/bootstrap.bundle.min.js}"></script>
+        <script th:src="@{/webjars/chart.js/dist/chart.umd.min.js}"></script>
+        <script th:src="@{/webjars/dompurify/dist/purify.min.js}"></script>
+        <script th:src="@{/webjars/marked/lib/marked.umd.js}"></script>
+        <script th:src="@{/webjars/xterm/lib/xterm.js}"></script>
+        <script th:src="@{/webjars/xterm-addon-fit/lib/xterm-addon-fit.js}"></script>
+        <script th:src="@{/webjars/codemirror/lib/codemirror.js}"></script>
+        <script th:src="@{/webjars/codemirror/mode/diff/diff.js}"></script>
         <script type="module" th:src="@{/js/connection-loss-monitor.js}"></script>
         <script type="module" th:src="@{/js/diff-viewer.js}"></script>
         <script type="module" th:src="@{/js/system-balloons.js}"></script>
