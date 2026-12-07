@@ -36,6 +36,11 @@ never exposed to the agent's `run_command` tool, unless explicitly whitelisted.
 Enabled servers connect for projects with access. Configuration changes reconnect the affected project integrations.
 Tool-list changes are picked up automatically.
 
+When connecting an OAuth server, Jupiter first discovers its protected-resource metadata. If discovery fails, the
+connection page shows the safe diagnostic returned for that failure; check the server URL and its metadata endpoint,
+then correct the settings and try connecting again. Issuer selection, when needed, is a separate step and is not an
+error.
+
 ## Tool-Name Collisions
 
 Tool names must be unique across connected MCP servers. If two servers expose the same effective tool name, Jupiter
