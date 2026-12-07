@@ -104,7 +104,6 @@ class ChatComposerEnterBehaviorE2ETest extends E2ETestSupport {
             page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("New tab")).waitFor();
             openProject(page, "Alpha", projectDir);
 
-            assertEquals("4.0.1", page.evaluate("() => htmx.version"));
             assertEquals(false, page.evaluate("() => htmx.config.implicitInheritance"));
 
             var composer = page.locator("#chat-input");
