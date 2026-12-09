@@ -59,12 +59,18 @@ public class McpOAuthController {
                     oauth.begin(id, callback, createBinding(request.getSession(true)), issuer).toString());
             return null;
         } catch (McpOAuthException e) {
-            log.error("Failed to launch OAuth sign in!", e);
             if (e.kind() == McpOAuthException.Kind.ISSUER_SELECTION) {
                 model.addAttribute("serverId", id);
                 model.addAttribute("issuerChoices", e.issuerChoices());
                 return "fragments/mcp-oauth-issuer-picker";
             }
+            if (e.kind() == McpOAuthException.Kind.DISCOVERY) {
+                log.error("MCP OAuth discovery failed for server {}: {}", id, e.getMessage());
+                response.setStatus(HttpStatus.BAD_REQUEST.value());
+                model.addAttribute("discoveryError", e.getMessage());
+                return "fragments/mcp-oauth-discovery-error";
+            }
+            log.error("Failed to launch OAuth sign in!", e);
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "OAuth connection could not be started.");
         }
     }
