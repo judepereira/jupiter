@@ -2,14 +2,20 @@ package com.judepereira.jupiter.agent.mcp.oauth;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.judepereira.jupiter.persistence.AppStateService;
 import com.judepereira.jupiter.persistence.Persistence;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -23,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import javax.net.ssl.SSLException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -66,7 +73,7 @@ public class McpOAuthService {
         requireCallback(callback);
         requireBinding(browserBinding);
         Persistence.McpOAuthSnapshot snapshot = persistence.getMcpOAuth(serverId)
-                .orElseThrow(() -> failure(McpOAuthException.Kind.DISCOVERY));
+                .orElseThrow(() -> discoveryFailure("The MCP server is no longer configured for OAuth."));
         if (snapshot.state() != null && isUsable(snapshot.state(), snapshot.url(), callback, selectedIssuer)) {
             return authorization(snapshot, snapshot.state(), browserBinding);
         }
@@ -74,20 +81,29 @@ public class McpOAuthService {
             throw reconnectRequired();
         }
         synchronized (registrationLocks[Math.floorMod(Long.hashCode(serverId), registrationLocks.length)]) {
-            snapshot = persistence.getMcpOAuth(serverId).orElseThrow(() -> failure(McpOAuthException.Kind.DISCOVERY));
+            snapshot = persistence.getMcpOAuth(serverId)
+                    .orElseThrow(() -> discoveryFailure("The MCP server is no longer configured for OAuth."));
             if (snapshot.state() != null && isUsable(snapshot.state(), snapshot.url(), callback, selectedIssuer)) {
                 return authorization(snapshot, snapshot.state(), browserBinding);
             }
             if (hasTokens(snapshot.state())) {
                 throw reconnectRequired();
             }
-            Discovery discovery;
+            URI server;
             try {
-                discovery = discover(URI.create(snapshot.url()), selectedIssuer);
+                server = discoveryUri(snapshot.url(), "The MCP server URL is invalid.");
             } catch (McpOAuthException exception) {
                 throw exception;
             } catch (RuntimeException exception) {
-                throw failure(McpOAuthException.Kind.DISCOVERY);
+                throw discoveryFailure("The MCP server URL is invalid.");
+            }
+            Discovery discovery;
+            try {
+                discovery = discover(server, selectedIssuer);
+            } catch (McpOAuthException exception) {
+                throw exception;
+            } catch (RuntimeException exception) {
+                throw discoveryFailure("OAuth discovery failed unexpectedly.");
             }
             Persistence.McpOAuthState registered = register(discovery, callback);
             if (!persistence.saveMcpOAuth(serverId, snapshot.generation(), snapshot.revision(), registered)) {
@@ -186,22 +202,22 @@ public class McpOAuthService {
     }
 
     private Discovery discover(URI server, String selectedIssuer) {
-        URI endpoint = http.validate(server);
+        URI endpoint = server;
         Challenge challenge = probeChallenge(endpoint);
         URI metadataUri = challengeResourceMetadata(challenge.header(), endpoint);
-        ResourceMetadata resource = metadataUri == null
-                ? fetchResourceMetadata(endpoint)
-                : fetch(metadataUri, ResourceMetadata.class);
+        URI fallback = metadataUri == null && !isRootPath(endpoint) ? wellKnownResourceOrigin(endpoint) : null;
+        ResourceMetadata resource = fetch(metadataUri == null ? wellKnownResource(endpoint) : metadataUri,
+                ResourceMetadata.class, "Protected-resource metadata", fallback);
         if (resource.resource() == null || resource.resource().isBlank()) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            throw discoveryFailure("Protected-resource metadata is missing its resource URL.");
         }
         if (resource.authorizationServers() == null || resource.authorizationServers().isEmpty()) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            throw discoveryFailure("Protected-resource metadata does not list an authorization server.");
+        }
+        if (resource.authorizationServers().stream().anyMatch(issuer -> issuer == null || issuer.isBlank())) {
+            throw discoveryFailure("Protected-resource metadata contains an invalid authorization-server URL.");
         }
         List<String> issuers = resource.authorizationServers().stream().map(this::validateIssuer).distinct().toList();
-        String resourceMetadataUrl = metadataUri == null
-                ? wellKnownResource(endpoint).toString()
-                : metadataUri.toString();
         if (selectedIssuer != null && !selectedIssuer.isBlank()) {
             if (!issuers.contains(selectedIssuer)) {
                 throw failure(McpOAuthException.Kind.ISSUER_SELECTION);
@@ -219,19 +235,30 @@ public class McpOAuthService {
         issuer = validateIssuer(issuer);
         if (resource.resource() == null || resource.authorizationServers() == null
                 || !resource.authorizationServers().contains(issuer)) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            throw discoveryFailure("Protected-resource metadata does not identify the selected authorization server.");
         }
-        URI resourceUri = http.validate(URI.create(resource.resource()));
-        AuthorizationMetadata auth = fetch(wellKnownAuthorization(URI.create(issuer)), AuthorizationMetadata.class);
-        if (!issuer.equals(auth.issuer()) || auth.authorizationEndpoint() == null || auth.tokenEndpoint() == null
-                || auth.registrationEndpoint() == null || !contains(auth.codeChallengeMethods(), "S256")
-                || !contains(auth.grantTypes(), "authorization_code") || !contains(auth.responseTypes(), "code")
-                || auth.responseModes() != null && !contains(auth.responseModes(), "query")) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+        URI resourceUri = discoveryUri(resource.resource(),
+                "Protected-resource metadata contains an invalid resource URL.");
+        AuthorizationMetadata auth = fetch(wellKnownAuthorization(URI.create(issuer)), AuthorizationMetadata.class,
+                "Authorization-server metadata");
+        if (!issuer.equals(auth.issuer())) {
+            throw discoveryFailure("Authorization-server metadata issuer does not match the selected issuer.");
         }
-        validateEndpoint(auth.authorizationEndpoint());
-        validateEndpoint(auth.tokenEndpoint());
-        validateEndpoint(auth.registrationEndpoint());
+        requireEndpoint(auth.authorizationEndpoint(), "authorization");
+        requireEndpoint(auth.tokenEndpoint(), "token");
+        requireEndpoint(auth.registrationEndpoint(), "registration");
+        if (!contains(auth.codeChallengeMethods(), "S256")) {
+            throw discoveryFailure("The authorization server does not advertise PKCE S256 support.");
+        }
+        if (!contains(auth.grantTypes(), "authorization_code")) {
+            throw discoveryFailure("The authorization server does not support the authorization_code grant.");
+        }
+        if (!contains(auth.responseTypes(), "code")) {
+            throw discoveryFailure("The authorization server does not support the code response type.");
+        }
+        if (auth.responseModes() != null && !contains(auth.responseModes(), "query")) {
+            throw discoveryFailure("The authorization server does not support the query response mode.");
+        }
         return new Discovery(issuer, auth, resourceUri.toString(), resource.scopesSupported());
     }
 
@@ -350,43 +377,101 @@ public class McpOAuthService {
                 }).build();
     }
 
-    private ResourceMetadata fetchResourceMetadata(URI endpoint) {
-        URI pathMetadata = wellKnownResource(endpoint);
+    private <T> T fetch(URI uri, Class<T> type, String phase, URI notFoundFallback) {
+        URI safeUri = discoveryUri(uri.toString(), phase + " contains an invalid URL.");
         try {
-            return fetchResourceMetadataAt(pathMetadata);
-        } catch (ResourceMetadataNotFound exception) {
-            URI originMetadata = wellKnownResourceOrigin(endpoint);
-            if (originMetadata.equals(pathMetadata)) {
-                throw failure(McpOAuthException.Kind.DISCOVERY);
-            }
-            return fetch(originMetadata, ResourceMetadata.class);
-        }
-    }
-
-    private ResourceMetadata fetchResourceMetadataAt(URI uri) {
-        try {
-            byte[] data = plainClient().get().uri(http.validate(uri)).exchange((request, response) -> {
+            byte[] data = plainClient().get().uri(safeUri).exchange((request, response) -> {
                 if (response.getStatusCode().value() == 404) {
                     throw new ResourceMetadataNotFound();
                 }
-                return bounded(response);
+                return boundedDiscovery(response, phase);
             });
-            return mapper.readValue(data, ResourceMetadata.class);
+            return readDiscovery(data, type, phase);
         } catch (ResourceMetadataNotFound exception) {
+            if (notFoundFallback != null) {
+                return fetch(notFoundFallback, type, phase, null);
+            }
+            throw discoveryFailure(phase + " returned HTTP 404.");
+        } catch (McpOAuthException exception) {
             throw exception;
         } catch (Exception exception) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            throw discoveryNetworkFailure(phase, exception);
         }
     }
 
-    private <T> T fetch(URI uri, Class<T> type) {
+    private <T> T fetch(URI uri, Class<T> type, String phase) {
+        return fetch(uri, type, phase, null);
+    }
+
+    private <T> T readDiscovery(byte[] data, Class<T> type, String phase) {
+        final T value;
         try {
-            byte[] data = plainClient().get().uri(http.validate(uri))
-                    .exchange((request, response) -> bounded(response));
-            return mapper.readValue(data, type);
-        } catch (Exception exception) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            value = mapper.readValue(data, type);
+        } catch (MismatchedInputException exception) {
+            throw discoveryFailure(phase + " is not a valid metadata document.");
+        } catch (JsonProcessingException exception) {
+            throw discoveryFailure(phase + " is not valid JSON.");
+        } catch (IOException exception) {
+            throw discoveryFailure(phase + " is not valid JSON.");
         }
+        if (value == null) {
+            throw discoveryFailure(phase + " must be a JSON object.");
+        }
+        return value;
+    }
+
+    private byte[] boundedDiscovery(ClientHttpResponse response, String phase) throws IOException {
+        if (!response.getStatusCode().is2xxSuccessful()) {
+            throw discoveryFailure(phase + " returned HTTP " + response.getStatusCode().value() + ".");
+        }
+        try {
+            return readLimited(response);
+        } catch (IllegalStateException exception) {
+            throw discoveryFailure(phase + " response is too large.");
+        }
+    }
+
+    private McpOAuthException discoveryNetworkFailure(String phase, Throwable failure) {
+        String category = throwableCategory(failure);
+        return discoveryFailure(phase + " could not be fetched (" + category + " failure).");
+    }
+
+    private String throwableCategory(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof UnknownHostException) {
+                return "DNS";
+            }
+            if (cause instanceof SocketTimeoutException || cause instanceof HttpTimeoutException) {
+                return "timeout";
+            }
+            if (cause instanceof SSLException) {
+                return "TLS";
+            }
+            if (cause instanceof ConnectException) {
+                return "connection refused or unavailable";
+            }
+        }
+        return "network";
+    }
+
+    private URI discoveryUri(String value, String reason) {
+        try {
+            return http.validate(URI.create(value));
+        } catch (IllegalArgumentException exception) {
+            throw discoveryFailure(reason);
+        }
+    }
+
+    private void requireEndpoint(String value, String endpointName) {
+        if (value == null || value.isBlank()) {
+            throw discoveryFailure("Authorization-server metadata is missing the " + endpointName + " endpoint.");
+        }
+        discoveryUri(value, "Authorization-server metadata contains an invalid " + endpointName + " endpoint.");
+    }
+
+    private boolean isRootPath(URI uri) {
+        String path = uri.getRawPath();
+        return path == null || path.isBlank() || "/".equals(path);
     }
 
     private <T> T post(String url, Object body, Class<T> type) {
@@ -455,22 +540,22 @@ public class McpOAuthService {
         Matcher matcher = Pattern.compile("(?i)(?:^|,)\\s*resource_metadata\\s*=\\s*(?:\"([^\"]+)\"|([^,\\s]+))")
                 .matcher(challenge.replaceFirst("(?i)^Bearer\\s+", ""));
         if (!matcher.find()) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            throw discoveryFailure("The server's authentication challenge contains an invalid metadata URL.");
         }
         String value = matcher.group(1) == null ? matcher.group(2) : matcher.group(1);
-        return http.validate(endpoint.resolve(value));
+        try {
+            return http.validate(endpoint.resolve(value));
+        } catch (RuntimeException exception) {
+            throw discoveryFailure("The server's authentication challenge contains an invalid metadata URL.");
+        }
     }
 
     private String validateIssuer(String issuer) {
-        URI uri = http.validate(URI.create(issuer));
+        URI uri = discoveryUri(issuer, "Protected-resource metadata contains an invalid authorization-server URL.");
         if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
-            throw failure(McpOAuthException.Kind.DISCOVERY);
+            throw discoveryFailure("Protected-resource metadata contains an invalid authorization-server URL.");
         }
         return uri.toString();
-    }
-
-    private void validateEndpoint(String endpoint) {
-        http.validate(URI.create(endpoint));
     }
 
     private URI wellKnownResource(URI resource) {
@@ -573,6 +658,10 @@ public class McpOAuthService {
 
     private String enc(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+
+    private McpOAuthException discoveryFailure(String message) {
+        return new McpOAuthException(McpOAuthException.Kind.DISCOVERY, message);
     }
 
     private McpOAuthException failure(McpOAuthException.Kind kind) {
