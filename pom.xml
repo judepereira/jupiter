@@ -129,7 +129,7 @@
         <dependency>
             <groupId>org.webjars.npm</groupId>
             <artifactId>chart.js</artifactId>
-            <version>4.6.2</version>
+            <version>4.6.3</version>
         </dependency>
         <dependency>
             <groupId>org.webjars.npm</groupId>
@@ -149,7 +149,7 @@
         <dependency>
             <groupId>org.webjars.npm</groupId>
             <artifactId>dompurify</artifactId>
-            <version>3.5.0</version>
+            <version>3.5.1</version>
         </dependency>
         <dependency>
             <groupId>org.webjars.npm</groupId>
