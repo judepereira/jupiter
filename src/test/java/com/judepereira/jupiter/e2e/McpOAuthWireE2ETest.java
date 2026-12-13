@@ -2,6 +2,9 @@ package com.judepereira.jupiter.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.judepereira.jupiter.agent.mcp.McpProjectMcpServerRuntimeManager;
@@ -11,6 +14,13 @@ import com.judepereira.jupiter.agent.tools.ToolExecutionContext;
 import com.judepereira.jupiter.persistence.AppStateService;
 import com.judepereira.jupiter.persistence.Persistence.McpAuthType;
 import com.judepereira.jupiter.persistence.Persistence.McpOAuthState;
+import com.judepereira.jupiter.ui.McpOAuthController;
+import com.microsoft.playwright.Browser;
+import com.microsoft.playwright.BrowserContext;
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.assertions.PlaywrightAssertions;
+import com.microsoft.playwright.options.AriaRole;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -30,10 +40,12 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -44,6 +56,101 @@ import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 class McpOAuthWireE2ETest extends E2ETestSupport {
+
+    @Test
+    void discoveryFailuresReachBrowserWithSanitizedReason(@TempDir Path tempDir) throws Exception {
+        AtomicReference<String> authMetadata = new AtomicReference<>("not-json SECRET_MARKER");
+        AtomicBoolean resourceMetadataAvailable = new AtomicBoolean();
+        HttpServer provider = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = provider.getAddress().getPort();
+        String resource = "https://mcp.example:" + port + "/mcp";
+        String issuer = "https://auth.example:" + port;
+        provider.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/mcp".equals(path)) {
+                exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
+                exchange.sendResponseHeaders(401, -1);
+                exchange.close();
+            } else if ("/.well-known/oauth-protected-resource/mcp".equals(path)) {
+                respond(exchange, 404, "{}");
+            } else if ("/.well-known/oauth-protected-resource".equals(path)) {
+                if (resourceMetadataAvailable.get()) {
+                    respond(exchange, 200,
+                            "{\"resource\":\"" + resource + "\",\"authorization_servers\":[\"" + issuer + "\"]}");
+                } else {
+                    respond(exchange, 404, "SECRET_MARKER");
+                }
+            } else if ("/.well-known/oauth-authorization-server".equals(path)) {
+                respond(exchange, 200, authMetadata.get());
+            } else {
+                respond(exchange, 404, "{}");
+            }
+        });
+        provider.start();
+        try (E2ETestSupport.RunningApp app = startApp(Files.createDirectories(tempDir.resolve("home")),
+                tempDir.resolve("state.db"),
+                Map.of("test.mcp.oauth.port", Integer.toString(port), "jupiter.http-auth.username", "e2e-user",
+                        "jupiter.http-auth.password", "e2e-password"),
+                WireConfig.class);
+                BrowserContext context = newBrowserContext(
+                        new Browser.NewContextOptions().setHttpCredentials("e2e-user", "e2e-password"))) {
+            AppStateService state = app.context().getBean(AppStateService.class);
+            Files.createDirectories(tempDir.resolve("project"));
+            long projectId = state.addOrReopenProject("OAuth discovery project", tempDir.resolve("project").toString())
+                    .id();
+            var server = state.createMcpServer("Discovery MCP", resource, true, List.of(), List.of(projectId));
+            state.updateMcpServerAuthType(server.id(), McpAuthType.OAUTH);
+            Page page = context.newPage();
+            Logger controllerLogger = (Logger) LoggerFactory.getLogger(McpOAuthController.class);
+            ListAppender<ILoggingEvent> logAppender = new ListAppender<>();
+            logAppender.start();
+            controllerLogger.addAppender(logAppender);
+            try {
+                List<DiscoveryFailureCase> cases = List.of(
+                        new DiscoveryFailureCase(true, "not-json SECRET_MARKER",
+                                "Authorization-server metadata is not valid JSON."),
+                        new DiscoveryFailureCase(true, "{\"issuer\":\"" + issuer + "\",\"authorization_endpoint\":\""
+                                + issuer + "/authorize\",\"token_endpoint\":\"" + issuer
+                                + "/token\",\"registration_endpoint\":\"" + issuer
+                                + "/register\",\"grant_types_supported\":[\"authorization_code\"],\"response_types_supported\":[\"code\"]}",
+                                "The authorization server does not advertise PKCE S256 support."),
+                        new DiscoveryFailureCase(false, "valid but unused",
+                                "Protected-resource metadata returned HTTP 404."));
+                for (DiscoveryFailureCase testCase : cases) {
+                    String expected = testCase.expectedReason();
+                    resourceMetadataAvailable.set(testCase.resourceMetadataAvailable());
+                    authMetadata.set(testCase.authorizationMetadata());
+                    page.navigate(app.baseUrl());
+                    page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Settings")).click();
+                    page.locator("#settings-mcp-servers-tab").click();
+                    PlaywrightAssertions.assertThat(page.locator("#settings-mcp-servers")).isVisible();
+                    var connect = page
+                            .locator("[data-mcp-server-id='" + server.id() + "'] [data-mcp-oauth-action='connect']");
+                    int priorLogCount = logAppender.list.size();
+                    Response response = page.waitForNavigation(() -> connect.click());
+                    assertThat(response.status()).isEqualTo(400);
+                    assertThat(response.headerValue("cache-control")).contains("no-store");
+                    PlaywrightAssertions.assertThat(page.getByRole(AriaRole.ALERT)).containsText(expected);
+                    PlaywrightAssertions.assertThat(page.getByRole(AriaRole.ALERT)).not().containsText("SECRET_MARKER");
+                    assertThat(logAppender.list.subList(priorLogCount, logAppender.list.size())).singleElement()
+                            .satisfies(event -> {
+                                assertThat(event.getFormattedMessage()).isEqualTo(
+                                        "MCP OAuth discovery failed for server " + server.id() + ": " + expected);
+                                assertThat(event.getThrowableProxy()).isNull();
+                            });
+                }
+            } finally {
+                controllerLogger.detachAppender(logAppender);
+                logAppender.stop();
+            }
+        } finally {
+            provider.stop(0);
+        }
+    }
+
+    private record DiscoveryFailureCase(boolean resourceMetadataAvailable, String authorizationMetadata,
+            String expectedReason) {
+    }
 
     @Test
     void discoversRegistersAndCompletesAuthorizationCodeGrantAgainstWireProvider(@TempDir Path tempDir)
